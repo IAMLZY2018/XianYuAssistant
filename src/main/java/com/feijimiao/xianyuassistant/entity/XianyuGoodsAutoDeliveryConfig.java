@@ -1,16 +1,21 @@
 package com.feijimiao.xianyuassistant.entity;
 
+import com.baomidou.mybatisplus.annotation.*;
 import lombok.Data;
 
+import java.time.LocalDateTime;
+
 /**
- * 商品自动发货配置实体类
+ * 商品自动发货配置实体
  */
 @Data
+@TableName("xianyu_goods_auto_delivery_config")
 public class XianyuGoodsAutoDeliveryConfig {
     
     /**
      * 主键ID
      */
+    @TableId(type = IdType.AUTO)
     private Long id;
     
     /**
@@ -41,10 +46,12 @@ public class XianyuGoodsAutoDeliveryConfig {
     /**
      * 创建时间
      */
-    private String createTime;
+    @TableField(fill = FieldFill.INSERT)
+    private LocalDateTime createTime = LocalDateTime.now();
     
     /**
      * 更新时间
      */
-    private String updateTime;
+    @TableField(fill = FieldFill.INSERT_UPDATE)
+    private LocalDateTime updateTime = LocalDateTime.now();
 }
