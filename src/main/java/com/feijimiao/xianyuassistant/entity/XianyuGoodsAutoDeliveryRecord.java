@@ -34,6 +34,11 @@ public class XianyuGoodsAutoDeliveryRecord {
     private String buyerUserId;
     
     /**
+     * 买家用户名称
+     */
+    private String buyerUserName;
+    
+    /**
      * 发货消息内容
      */
     private String content;
@@ -47,4 +52,9 @@ public class XianyuGoodsAutoDeliveryRecord {
      * 创建时间
      */
     private String createTime;
+    
+    /**
+     * 商品标题（关联查询字段）
+     */
+    private String goodsTitle;
 }
