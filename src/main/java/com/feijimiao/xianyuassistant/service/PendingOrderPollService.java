@@ -1,6 +1,8 @@
 package com.feijimiao.xianyuassistant.service;
 
 import com.feijimiao.xianyuassistant.entity.XianyuGoodsOrder;
+import com.feijimiao.xianyuassistant.entity.XianyuGoodsConfig;
+import com.feijimiao.xianyuassistant.mapper.XianyuGoodsConfigMapper;
 import com.feijimiao.xianyuassistant.mapper.XianyuGoodsOrderMapper;
 import com.feijimiao.xianyuassistant.service.AccountMtopPacer;
 import com.feijimiao.xianyuassistant.service.AccountRiskGuardService;
@@ -13,6 +15,8 @@ import org.springframework.stereotype.Service;
 
 import java.util.List;
 import java.util.Map;
+import java.util.HashSet;
+import java.util.Set;
 
 @Slf4j
 @Service
@@ -33,6 +37,9 @@ public class PendingOrderPollService {
     @Autowired
     private OrderReconciliationService reconciliationService;
 
+    @Autowired
+    private XianyuGoodsConfigMapper goodsConfigMapper;
+
     @SuppressWarnings("unchecked")
     public int deliverPendingOrders(Long accountId) {
         if (!riskGuardService.isOperationAllowed(accountId, "ORDER_POLL")) {
@@ -41,6 +48,20 @@ public class PendingOrderPollService {
         accountMtopPacer.acquireSlotAndWait(String.valueOf(accountId), AccountMtopPacer.PacingTier.BACKGROUND);
         List<Map<String, Object>> pendingOrders = orderService.queryPendingOrders(accountId);
         if (pendingOrders == null || pendingOrders.isEmpty()) {
+            return 0;
+        }
+        syncOrdersToDb(accountId, pendingOrders);
+
+        List<XianyuGoodsConfig> goodsConfigs = goodsConfigMapper.selectByAccountId(accountId);
+        Set<String> autoDeliveryGoodsIds = new HashSet<>();
+        if (goodsConfigs != null) {
+            for (XianyuGoodsConfig config : goodsConfigs) {
+                if (Integer.valueOf(1).equals(config.getXianyuAutoDeliveryOn())) {
+                    autoDeliveryGoodsIds.add(config.getXyGoodsId());
+                }
+            }
+        }
+        if (autoDeliveryGoodsIds.isEmpty()) {
             return 0;
         }
 
@@ -57,6 +78,10 @@ public class PendingOrderPollService {
                 if (orderId == null || !"待发货".equals(orderStatus)) continue;
 
                 String itemId = (String) commonData.get("itemId");
+                if (itemId == null || itemId.isBlank() || !autoDeliveryGoodsIds.contains(itemId)) {
+                    log.debug("【账号{}】跳过无需自动发货订单: orderId={}, itemId={}", accountId, orderId, itemId);
+                    continue;
+                }
                 try (OrderDeliveryLockRegistry.LockLease ignored = OrderDeliveryLockRegistry.acquire(accountId, orderId)) {
                     XianyuGoodsOrder existing = orderMapper.selectByAccountIdAndOrderId(accountId, orderId);
                     if ((existing != null && Integer.valueOf(1).equals(existing.getState()))
@@ -71,26 +96,17 @@ public class PendingOrderPollService {
 
                     log.info("【账号{}】开始发货: orderId={}, itemId={}", accountId, orderId, itemId);
                     accountMtopPacer.acquireSlotAndWait(String.valueOf(accountId), AccountMtopPacer.PacingTier.INTERACTIVE);
-                    String result = itemId != null && !itemId.isEmpty()
-                            ? orderService.consignDummyDeliveryWithConfig(accountId, itemId, orderId)
-                            : orderService.consignDummyDelivery(accountId, orderId, null, null);
-                    if (result != null) {
+                    OrderService.ConsignDeliveryResult result =
+                            orderService.consignDummyDeliveryWithConfigDetailed(accountId, itemId, orderId);
+                    if (result != null && result.isSuccess()) {
                         log.info("【账号{}】凭证发货成功: orderId={}", accountId, orderId);
-                        if (existing != null) {
-                            orderMapper.updateStateAndContent(existing.getId(), 1, "凭证发货");
-                        } else {
-                            XianyuGoodsOrder record = buildOrderRecord(accountId, order);
-                            record.setContent("凭证发货");
-                            record.setState(1);
-                            record.setConfirmState(1);
-                            orderMapper.insert(record);
-                        }
                         deliveryCount++;
+                    } else if (result != null && result.isSkipped()) {
+                        log.info("【账号{}】凭证发货跳过: orderId={}, reason={}",
+                                accountId, orderId, result.getFailReason());
                     } else {
-                        log.error("【账号{}】凭证发货失败: orderId={}", accountId, orderId);
-                        if (existing != null) {
-                            orderMapper.updateStateContentAndFailReason(existing.getId(), -1, null, "凭证发货失败");
-                        }
+                        String failReason = result != null ? result.getFailReason() : "虚拟发货结果为空";
+                        log.error("【账号{}】凭证发货失败: orderId={}, reason={}", accountId, orderId, failReason);
                     }
                 }
             } catch (Exception e) {

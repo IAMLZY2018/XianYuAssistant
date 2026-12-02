@@ -202,14 +202,22 @@ public class OrderController {
             if (reqDTO.getXyGoodsId() == null || reqDTO.getXyGoodsId().isEmpty()) {
                 return ResultObject.failed("商品ID不能为空");
             }
-            String result = orderService.consignDummyDeliveryWithConfig(reqDTO.getXianyuAccountId(), reqDTO.getXyGoodsId(), reqDTO.getOrderId());
-            if (result != null) {
-                log.info("凭证发货成功: xianyuAccountId={}, orderId={}, result={}", reqDTO.getXianyuAccountId(), reqDTO.getOrderId(), result);
-                return ResultObject.success(result);
-            } else {
-                log.error("凭证发货失败: xianyuAccountId={}, orderId={}", reqDTO.getXianyuAccountId(), reqDTO.getOrderId());
-                return ResultObject.failed("凭证发货失败");
+            OrderService.ConsignDeliveryResult result = orderService.consignDummyDeliveryWithConfigDetailed(
+                    reqDTO.getXianyuAccountId(), reqDTO.getXyGoodsId(), reqDTO.getOrderId());
+            if (result != null && result.isSuccess()) {
+                log.info("凭证发货成功: xianyuAccountId={}, orderId={}, result={}",
+                        reqDTO.getXianyuAccountId(), reqDTO.getOrderId(), result.getMessage());
+                return ResultObject.success(result.getMessage());
             }
+            if (result != null && result.isSkipped()) {
+                log.info("凭证发货跳过: xianyuAccountId={}, orderId={}, reason={}",
+                        reqDTO.getXianyuAccountId(), reqDTO.getOrderId(), result.getFailReason());
+                return ResultObject.failed(result.getFailReason());
+            }
+            String failReason = result != null ? result.getFailReason() : null;
+            log.error("凭证发货失败: xianyuAccountId={}, orderId={}, reason={}",
+                    reqDTO.getXianyuAccountId(), reqDTO.getOrderId(), failReason);
+            return ResultObject.failed(failReason != null ? failReason : "凭证发货失败");
         } catch (Exception e) {
             log.error("凭证发货异常: xianyuAccountId={}, orderId={}", reqDTO.getXianyuAccountId(), reqDTO.getOrderId(), e);
             return ResultObject.failed("凭证发货失败: " + e.getMessage());

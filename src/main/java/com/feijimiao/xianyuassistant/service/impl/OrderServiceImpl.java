@@ -10,17 +10,20 @@ import java.util.Map;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.feijimiao.xianyuassistant.entity.XianyuGoodsAutoDeliveryConfig;
 import com.feijimiao.xianyuassistant.entity.XianyuGoodsOrder;
-import com.feijimiao.xianyuassistant.exception.BusinessException;
 import com.feijimiao.xianyuassistant.mapper.XianyuGoodsAutoDeliveryConfigMapper;
 import com.feijimiao.xianyuassistant.mapper.XianyuGoodsOrderMapper;
 import com.feijimiao.xianyuassistant.service.AccountService;
+import com.feijimiao.xianyuassistant.service.OrderDeliveryLockRegistry;
+import com.feijimiao.xianyuassistant.service.OrderReconciliationService;
 import com.feijimiao.xianyuassistant.service.OrderService;
 import com.feijimiao.xianyuassistant.service.delivery.DeliveryContext;
 import com.feijimiao.xianyuassistant.service.delivery.DeliveryStrategyResolver;
+import com.feijimiao.xianyuassistant.service.delivery.OrderDetailFetcher;
 import com.feijimiao.xianyuassistant.utils.SensitiveMaskUtils;
 import com.feijimiao.xianyuassistant.utils.XianyuApiCallUtils;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Service;
 
 import java.net.http.HttpClient;
@@ -53,6 +56,13 @@ public class OrderServiceImpl implements OrderService {
 
     @Autowired
     private DeliveryStrategyResolver deliveryStrategyResolver;
+
+    @Autowired
+    private OrderDetailFetcher orderDetailFetcher;
+
+    @Lazy
+    @Autowired
+    private OrderReconciliationService reconciliationService;
     
     private final ObjectMapper objectMapper = new ObjectMapper();
     
@@ -78,8 +88,10 @@ public class OrderServiceImpl implements OrderService {
 
             String limitedText = tradeText;
             if (limitedText != null && limitedText.length() > 200) {
+                int originalLength = limitedText.length();
                 limitedText = limitedText.substring(0, 200);
-                log.info("【账号{}】发货内容超过200字，已截断", accountId);
+                log.warn("【账号{}】虚拟发货内容超过闲鱼200字限制，已截断: orderId={}, originalLen={}",
+                        accountId, orderId, originalLength);
             }
 
             List<String> limitedImages = new ArrayList<>();
@@ -448,80 +460,186 @@ public class OrderServiceImpl implements OrderService {
 
     @Override
     public String consignDummyDeliveryWithConfig(Long accountId, String xyGoodsId, String orderId) {
-        log.info("【账号{}】带配置凭证发货: xyGoodsId={}, orderId={}", accountId, xyGoodsId, orderId);
+        ConsignDeliveryResult result = consignDummyDeliveryWithConfigDetailed(accountId, xyGoodsId, orderId);
+        return result != null && result.isSuccess() ? result.getMessage() : null;
+    }
 
-        XianyuGoodsAutoDeliveryConfig deliveryConfig = autoDeliveryConfigMapper.findByAccountIdAndGoodsIdAndSkuId(accountId, xyGoodsId, null);
-        if (deliveryConfig == null) {
-            deliveryConfig = autoDeliveryConfigMapper.findByAccountIdAndGoodsIdNoSku(accountId, xyGoodsId);
+    @Override
+    public ConsignDeliveryResult consignDummyDeliveryWithConfigDetailed(Long accountId, String xyGoodsId, String orderId) {
+        if (accountId == null || xyGoodsId == null || xyGoodsId.isBlank()
+                || orderId == null || orderId.isBlank()) {
+            return ConsignDeliveryResult.fail("账号ID、商品ID或订单ID不能为空", null);
         }
 
-        if (deliveryConfig == null) {
-            log.warn("【账号{}】商品无发货配置，请先配置自动发货: xyGoodsId={}", accountId, xyGoodsId);
-            throw new BusinessException(89282,"商品无发货配置，请先配置自动发货");
-        }
-
-        int deliveryMode = deliveryConfig.getDeliveryMode() != null ? deliveryConfig.getDeliveryMode() : 1;
-
-        // 从订单记录中获取 sId 和 buyerUserName，供卡密发货策略使用
-        XianyuGoodsOrder existingOrder = orderMapper.selectByAccountIdAndOrderId(accountId, orderId);
-        String sId = null;
-        String buyerUserName = null;
-        if (existingOrder != null) {
-            sId = existingOrder.getSid();
-            buyerUserName = existingOrder.getBuyerUserName();
-        }
-        if (sId == null || sId.isEmpty()) {
-            sId = orderId; // fallback
-        }
-
-        DeliveryContext ctx = DeliveryContext.builder()
-                .accountId(accountId)
-                .xyGoodsId(xyGoodsId)
-                .orderId(orderId)
-                .sId(sId)
-                .buyerUserName(buyerUserName)
-                .deliveryConfig(deliveryConfig)
-                .build();
-
-        String content = deliveryStrategyResolver.resolve(deliveryMode, ctx);
-        if (content == null) {
-            String failMsg = deliveryMode == 1 ? "未配置发货内容" : (deliveryMode == 2 ? "卡密库存不足，无可用卡密" : "未知的发货模式: " + deliveryMode);
-            log.warn("【账号{}】发货内容解析失败: {}", accountId, failMsg);
-            return null;
-        }
-
-        List<String> imageUrls = new ArrayList<>();
-        String imageUrlStr = deliveryConfig.getAutoDeliveryImageUrl();
-        if (imageUrlStr != null && !imageUrlStr.trim().isEmpty()) {
-            for (String url : imageUrlStr.split(",")) {
-                String trimmed = url.trim();
-                if (!trimmed.isEmpty()) imageUrls.add(trimmed);
+        try (OrderDeliveryLockRegistry.LockLease ignored = OrderDeliveryLockRegistry.acquire(accountId, orderId)) {
+            XianyuGoodsOrder existingOrder = orderMapper.selectByAccountIdAndOrderId(accountId, orderId);
+            if (existingOrder != null && Integer.valueOf(1).equals(existingOrder.getState())) {
+                return ConsignDeliveryResult.skipped("订单已完成发货");
             }
-        }
+            if (reconciliationService != null && reconciliationService.hasUncertainWsSend(accountId, orderId)) {
+                return ConsignDeliveryResult.skipped("WS 发货 ACK 结果不确定，需人工核对");
+            }
+            if (isBargainNotReadyForDelivery(existingOrder)) {
+                return ConsignDeliveryResult.skipped("拼一刀订单尚未完成免拼或刀成");
+            }
 
-        log.info("【账号{}】带配置凭证发货: orderId={}, deliveryMode={}, contentLen={}, imageCount={}", accountId, orderId, deliveryMode, content.length(), imageUrls.size());
-        String result = consignDummyDelivery(accountId, orderId, content, imageUrls);
+            OrderDetailFetcher.OrderDetailInfo detail = orderDetailFetcher.fetch(accountId, xyGoodsId, orderId);
+            if (detail == null) {
+                String failReason = "获取订单详情失败(可能Cookie过期)，请检查Cookie状态";
+                markConsignFailed(existingOrder, accountId, xyGoodsId, orderId, null, failReason);
+                return ConsignDeliveryResult.fail(failReason, null);
+            }
 
-        if (result != null) {
             if (existingOrder != null) {
-                orderMapper.updateStateAndContent(existingOrder.getId(), 1, content);
-                orderMapper.updateConfirmState(accountId, orderId);
-                log.info("【账号{}】凭证发货成功，已更新订单状态: orderId={}", accountId, orderId);
-            } else {
-                XianyuGoodsOrder record = new XianyuGoodsOrder();
-                record.setXianyuAccountId(accountId);
-                record.setXyGoodsId(xyGoodsId);
-                record.setOrderId(orderId);
-                record.setPnmId("api_" + orderId);
-                record.setContent(content);
-                record.setState(1);
-                record.setConfirmState(1);
-                orderMapper.insert(record);
-                log.info("【账号{}】凭证发货成功，已新建订单记录: orderId={}", accountId, orderId);
+                orderMapper.updateOrderDetail(existingOrder.getId(), detail.buyerUserName,
+                        detail.orderCreateTime, detail.paySuccessTime, detail.consignTime,
+                        detail.skuName, detail.goodsTitle, detail.totalPrice, detail.buyNum);
             }
-        }
 
-        return result;
+            String orderSkuId = detail.skuId;
+            int buyNum = detail.buyNum != null && detail.buyNum > 0 ? detail.buyNum : 1;
+            XianyuGoodsAutoDeliveryConfig deliveryConfig = null;
+            if (orderSkuId != null && !orderSkuId.isBlank()) {
+                deliveryConfig = autoDeliveryConfigMapper.findByAccountIdAndGoodsIdAndSkuId(
+                        accountId, xyGoodsId, orderSkuId);
+            }
+            if (deliveryConfig == null) {
+                deliveryConfig = autoDeliveryConfigMapper.findByAccountIdAndGoodsIdNoSku(accountId, xyGoodsId);
+            }
+            if (deliveryConfig == null) {
+                String failReason = "商品无发货配置，请先配置自动发货";
+                markConsignFailed(existingOrder, accountId, xyGoodsId, orderId, null, failReason);
+                return ConsignDeliveryResult.fail(failReason, null);
+            }
+
+            int deliveryMode = deliveryConfig.getDeliveryMode() != null ? deliveryConfig.getDeliveryMode() : 1;
+            String sId = existingOrder != null ? existingOrder.getSid() : null;
+            if (sId == null || sId.isBlank()) {
+                sId = orderId;
+            }
+            String buyerUserName = detail.buyerUserName;
+            if ((buyerUserName == null || buyerUserName.isBlank()) && existingOrder != null) {
+                buyerUserName = existingOrder.getBuyerUserName();
+            }
+
+            DeliveryContext ctx = DeliveryContext.builder()
+                    .accountId(accountId)
+                    .xyGoodsId(xyGoodsId)
+                    .orderId(orderId)
+                    .sId(sId)
+                    .buyerUserName(buyerUserName)
+                    .deliveryConfig(deliveryConfig)
+                    .build();
+
+            StringBuilder combinedContent = new StringBuilder();
+            for (int i = 0; i < buyNum; i++) {
+                String itemContent = deliveryStrategyResolver.resolve(deliveryMode, ctx);
+                if (itemContent == null) {
+                    String failReason;
+                    String partialContent = null;
+                    if (i == 0) {
+                        failReason = deliveryMode == 1
+                                ? "未配置发货内容"
+                                : (deliveryMode == 2 ? "卡密库存不足，无可用卡密" : "未知的发货模式: " + deliveryMode);
+                    } else {
+                        failReason = "卡密库存不足，已扣出部分内容需人工核对补发";
+                        partialContent = combinedContent.toString();
+                    }
+                    log.warn("【账号{}】发货内容解析失败: orderId={}, buyNum={}, resolvedCount={}, reason={}",
+                            accountId, orderId, buyNum, i, failReason);
+                    markConsignFailed(existingOrder, accountId, xyGoodsId, orderId, partialContent, failReason);
+                    return ConsignDeliveryResult.fail(failReason, partialContent);
+                }
+                if (i > 0) {
+                    combinedContent.append('\n');
+                }
+                combinedContent.append(itemContent);
+            }
+
+            String content = combinedContent.toString();
+            boolean truncated = content.length() > 200;
+            if (truncated) {
+                log.warn("【账号{}】虚拟发货内容将按闲鱼200字限制截断: orderId={}, originalLen={}, limitedLen=200",
+                        accountId, orderId, content.length());
+            }
+
+            List<String> imageUrls = new ArrayList<>();
+            String imageUrlStr = deliveryConfig.getAutoDeliveryImageUrl();
+            if (imageUrlStr != null && !imageUrlStr.trim().isEmpty()) {
+                for (String url : imageUrlStr.split(",")) {
+                    String trimmed = url.trim();
+                    if (!trimmed.isEmpty()) {
+                        imageUrls.add(trimmed);
+                    }
+                }
+            }
+
+            log.info("【账号{}】带配置兜底发货: orderId={}, deliveryMode={}, contentLen={}, imageCount={}, buyNum={}",
+                    accountId, orderId, deliveryMode, content.length(), imageUrls.size(), buyNum);
+            String result = consignDummyDelivery(accountId, orderId, content, imageUrls);
+            if (result != null) {
+                if (existingOrder != null) {
+                    orderMapper.updateStateContentAndFailReason(existingOrder.getId(), 1, content, null);
+                    orderMapper.updateConfirmState(accountId, orderId);
+                } else {
+                    XianyuGoodsOrder record = buildConsignOrderRecord(accountId, xyGoodsId, orderId, detail, content);
+                    orderMapper.insert(record);
+                }
+                log.info("【账号{}】带配置兜底发货成功: orderId={}", accountId, orderId);
+                return ConsignDeliveryResult.ok(result, content, truncated);
+            }
+
+            String failReason = "虚拟发货API失败";
+            markConsignFailed(existingOrder, accountId, xyGoodsId, orderId, content, failReason);
+            return ConsignDeliveryResult.fail(failReason, content);
+        }
+    }
+
+    private XianyuGoodsOrder buildConsignOrderRecord(Long accountId, String xyGoodsId, String orderId,
+                                                     OrderDetailFetcher.OrderDetailInfo detail, String content) {
+        XianyuGoodsOrder record = new XianyuGoodsOrder();
+        record.setXianyuAccountId(accountId);
+        record.setXyGoodsId(xyGoodsId);
+        record.setOrderId(orderId);
+        record.setPnmId("api_" + orderId);
+        record.setBuyerUserName(detail.buyerUserName);
+        record.setGoodsTitle(detail.goodsTitle);
+        record.setSkuName(detail.skuName);
+        record.setOrderCreateTime(detail.orderCreateTime);
+        record.setPaySuccessTime(detail.paySuccessTime);
+        record.setConsignTime(detail.consignTime);
+        record.setTotalPrice(detail.totalPrice);
+        record.setBuyNum(detail.buyNum);
+        record.setContent(content);
+        record.setState(1);
+        record.setConfirmState(1);
+        return record;
+    }
+
+    private void markConsignFailed(XianyuGoodsOrder existingOrder, Long accountId, String xyGoodsId,
+                                   String orderId, String content, String failReason) {
+        if (existingOrder != null) {
+            orderMapper.updateStateContentAndFailReason(existingOrder.getId(), -1, content, failReason);
+            return;
+        }
+        XianyuGoodsOrder record = new XianyuGoodsOrder();
+        record.setXianyuAccountId(accountId);
+        record.setXyGoodsId(xyGoodsId);
+        record.setOrderId(orderId);
+        record.setPnmId("api_" + orderId);
+        record.setContent(content);
+        record.setState(-1);
+        record.setConfirmState(0);
+        record.setFailReason(failReason);
+        orderMapper.insert(record);
+    }
+
+    private boolean isBargainNotReadyForDelivery(XianyuGoodsOrder existingOrder) {
+        if (existingOrder == null || !Integer.valueOf(1).equals(existingOrder.getIsBargain())) {
+            return false;
+        }
+        String stage = existingOrder.getBargainStage();
+        return !"free_shipping_succeeded".equals(stage) && !"ready".equals(stage);
     }
 
     private static final String FREE_SHIPPING_API = "mtop.idle.groupon.activity.seller.freeshipping";

@@ -42,6 +42,8 @@ public class ApiDeliveryScheduler {
     private AccountMtopPacer accountMtopPacer;
     @Autowired
     private OrderReconciliationService reconciliationService;
+    @Autowired(required = false)
+    private EmailNotifyService emailNotifyService;
 
     private final AtomicBoolean running = new AtomicBoolean();
     private final ConcurrentHashMap<Long, Long> nextPollTime = new ConcurrentHashMap<>();
@@ -68,14 +70,14 @@ public class ApiDeliveryScheduler {
                     continue;
                 }
                 nextPollTime.put(accountId, now + ThreadLocalRandom.current().nextLong(30_000L, 55_001L));
-                try {
-                    if (!webSocketService.isConnected(accountId)) {
+                if (!webSocketService.isConnected(accountId)) {
+                    try {
                         pollAndDeliver(accountId);
+                        staggerAccounts();
+                    } catch (Exception e) {
+                        log.warn("【账号{}】API发货轮询异常: {}", accountId, e.getMessage());
                     }
-                } catch (Exception e) {
-                    log.warn("【账号{}】API发货轮询异常: {}", accountId, e.getMessage());
                 }
-                staggerAccounts();
             }
         } finally {
             running.set(false);
@@ -122,7 +124,8 @@ public class ApiDeliveryScheduler {
                     continue;
                 }
                 XianyuGoodsOrder existing = orderMapper.selectByAccountIdAndOrderId(accountId, orderId);
-                if ((existing != null && Integer.valueOf(1).equals(existing.getState()))
+                if ((existing != null && (Integer.valueOf(1).equals(existing.getState())
+                        || Integer.valueOf(-1).equals(existing.getState())))
                         || reconciliationService.hasUncertainWsSend(accountId, orderId)
                         || isBargainNotReadyForDelivery(existing)) {
                     continue;
@@ -137,7 +140,7 @@ public class ApiDeliveryScheduler {
         }
 
         log.info("【账号{}】API发货: 发现{}笔待发货订单(WS未连接)", accountId, toDeliver.size());
-        int randomDelay = ThreadLocalRandom.current().nextInt(20, 31);
+        int randomDelay = firstDeliveryDelaySeconds();
         try {
             Thread.sleep(randomDelay * 1000L);
         } catch (InterruptedException e) {
@@ -153,18 +156,29 @@ public class ApiDeliveryScheduler {
                 String itemId = stringValue(commonData.get("itemId"));
                 try (OrderDeliveryLockRegistry.LockLease ignored = OrderDeliveryLockRegistry.acquire(accountId, orderId)) {
                     XianyuGoodsOrder latest = orderMapper.selectByAccountIdAndOrderId(accountId, orderId);
-                    if ((latest != null && Integer.valueOf(1).equals(latest.getState()))
+                    if ((latest != null && (Integer.valueOf(1).equals(latest.getState())
+                            || Integer.valueOf(-1).equals(latest.getState())))
                             || reconciliationService.hasUncertainWsSend(accountId, orderId)
                             || isBargainNotReadyForDelivery(latest)) {
                         continue;
                     }
                     log.info("【账号{}】API发货[{}/{}]: orderId={}, itemId={}", accountId, i + 1, toDeliver.size(), orderId, itemId);
                     accountMtopPacer.acquireSlotAndWait(String.valueOf(accountId), AccountMtopPacer.PacingTier.INTERACTIVE);
-                    String result = orderService.consignDummyDeliveryWithConfig(accountId, itemId, orderId);
-                    if (result != null && latest != null) {
-                        orderMapper.updateStateAndContent(latest.getId(), 1, "凭证发货");
-                    } else if (result == null) {
-                        log.error("【账号{}】API发货失败: orderId={}", accountId, orderId);
+                    OrderService.ConsignDeliveryResult result =
+                            orderService.consignDummyDeliveryWithConfigDetailed(accountId, itemId, orderId);
+                    if (result != null && result.isSuccess()) {
+                        if (result.isTruncated()) {
+                            log.warn("【账号{}】API兜底发货成功但内容已截断: orderId={}", accountId, orderId);
+                            notifyDeliveryFailureSafely(itemId, orderId,
+                                    "API兜底发货成功但内容超过闲鱼200字限制已截断，请登录后台核对完整内容并联系买家补发");
+                        }
+                    } else if (result != null && result.isSkipped()) {
+                        log.info("【账号{}】API发货跳过: orderId={}, reason={}",
+                                accountId, orderId, result.getFailReason());
+                    } else {
+                        String failReason = result != null ? result.getFailReason() : "虚拟发货结果为空";
+                        log.error("【账号{}】API发货失败: orderId={}, reason={}", accountId, orderId, failReason);
+                        notifyDeliveryFailureSafely(itemId, orderId, failReason);
                     }
                 }
                 if (i < toDeliver.size() - 1) {
@@ -176,7 +190,11 @@ public class ApiDeliveryScheduler {
         }
     }
 
-    private void staggerAccounts() {
+    int firstDeliveryDelaySeconds() {
+        return ThreadLocalRandom.current().nextInt(20, 31);
+    }
+
+    void staggerAccounts() {
         try {
             Thread.sleep(ThreadLocalRandom.current().nextLong(2_000L, 5_001L));
         } catch (InterruptedException e) {
@@ -184,11 +202,22 @@ public class ApiDeliveryScheduler {
         }
     }
 
-    private void staggerOrders() {
+    void staggerOrders() {
         try {
             Thread.sleep(ThreadLocalRandom.current().nextLong(5_000L, 10_001L));
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        }
+    }
+
+    private void notifyDeliveryFailureSafely(String itemId, String orderId, String failReason) {
+        if (emailNotifyService == null) {
+            return;
+        }
+        try {
+            emailNotifyService.sendAutoDeliveryFailEmail(null, itemId, orderId, failReason);
+        } catch (Exception e) {
+            log.warn("【订单{}】发送自动发货告警邮件失败: {}", orderId, e.getMessage());
         }
     }
 

@@ -30,6 +30,8 @@ public interface OrderService {
 
     String consignDummyDeliveryWithConfig(Long accountId, String xyGoodsId, String orderId);
 
+    ConsignDeliveryResult consignDummyDeliveryWithConfigDetailed(Long accountId, String xyGoodsId, String orderId);
+
     /**
      * 获取订单详情
      *
@@ -55,6 +57,64 @@ public interface OrderService {
      * @return 免拼调用结果
      */
     FreeShippingResult freeShippingBargainOrder(Long accountId, String orderId, String itemId, String buyerId);
+
+    /**
+     * 兜底虚拟发货结果
+     */
+    class ConsignDeliveryResult {
+        private final boolean success;
+        private final boolean skipped;
+        private final String message;
+        private final String content;
+        private final String failReason;
+        private final boolean truncated;
+
+        private ConsignDeliveryResult(boolean success, boolean skipped, String message,
+                                      String content, String failReason, boolean truncated) {
+            this.success = success;
+            this.skipped = skipped;
+            this.message = message;
+            this.content = content;
+            this.failReason = failReason;
+            this.truncated = truncated;
+        }
+
+        public static ConsignDeliveryResult ok(String message, String content, boolean truncated) {
+            return new ConsignDeliveryResult(true, false, message, content, null, truncated);
+        }
+
+        public static ConsignDeliveryResult skipped(String reason) {
+            return new ConsignDeliveryResult(false, true, null, null, reason, false);
+        }
+
+        public static ConsignDeliveryResult fail(String failReason, String content) {
+            return new ConsignDeliveryResult(false, false, null, content, failReason, false);
+        }
+
+        public boolean isSuccess() {
+            return success;
+        }
+
+        public boolean isSkipped() {
+            return skipped;
+        }
+
+        public String getMessage() {
+            return message;
+        }
+
+        public String getContent() {
+            return content;
+        }
+
+        public String getFailReason() {
+            return failReason;
+        }
+
+        public boolean isTruncated() {
+            return truncated;
+        }
+    }
 
     /**
      * 免拼发货调用结果
