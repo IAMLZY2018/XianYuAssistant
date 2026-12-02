@@ -2,6 +2,7 @@ package com.feijimiao.xianyuassistant.controller;
 
 import com.feijimiao.xianyuassistant.common.ResultObject;
 import com.feijimiao.xianyuassistant.controller.dto.QRLoginResponse;
+import com.feijimiao.xianyuassistant.controller.dto.QRLoginGenerateReqDTO;
 import com.feijimiao.xianyuassistant.controller.dto.QRStatusResponse;
 import com.feijimiao.xianyuassistant.service.QRLoginService;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -24,8 +25,9 @@ public class QRLoginController {
      * 生成二维码
      */
     @PostMapping("/generate")
-    public ResultObject<QRLoginResponse> generateQRCode() {
-        return ResultObject.success(qrLoginService.generateQRCode());
+    public ResultObject<QRLoginResponse> generateQRCode(@RequestBody(required = false) QRLoginGenerateReqDTO reqDTO) {
+        Long targetAccountId = reqDTO == null ? null : reqDTO.getTargetAccountId();
+        return ResultObject.success(qrLoginService.generateQRCode(targetAccountId));
     }
     
     /**

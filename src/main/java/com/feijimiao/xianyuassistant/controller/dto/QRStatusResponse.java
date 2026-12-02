@@ -14,4 +14,5 @@ public class QRStatusResponse {
     private String unb;
     private String verificationUrl;
     private String message;
+    private Long accountId;
 }

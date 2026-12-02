@@ -18,4 +18,9 @@ public class ItemDetailReqDTO {
      * 用于获取商品详情时的API调用
      */
     private String cookieId;
+
+    /**
+     * 闲鱼账号ID
+     */
+    private Long xianyuAccountId;
 }

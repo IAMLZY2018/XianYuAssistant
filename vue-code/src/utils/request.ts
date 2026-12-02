@@ -1,6 +1,38 @@
 import axios, { type AxiosInstance, type AxiosRequestConfig, type AxiosResponse } from 'axios'
-import { ElMessage } from 'element-plus'
+import { toast } from './toast'
 import type { ApiResponse } from '@/types'
+
+// Token存储key
+const TOKEN_KEY = 'xianyu_auth_token'
+const USERNAME_KEY = 'xianyu_auth_username'
+
+/** 获取Token */
+export function getAuthToken(): string | null {
+  return localStorage.getItem(TOKEN_KEY)
+}
+
+/** 设置Token */
+export function setAuthToken(token: string, username: string) {
+  localStorage.setItem(TOKEN_KEY, token)
+  localStorage.setItem(USERNAME_KEY, username)
+}
+
+/** 清除Token */
+export function clearAuthToken() {
+  localStorage.removeItem(TOKEN_KEY)
+  localStorage.removeItem(USERNAME_KEY)
+  localStorage.removeItem('xianyu_current_account_id')
+}
+
+/** 获取用户名 */
+export function getAuthUsername(): string | null {
+  return localStorage.getItem(USERNAME_KEY)
+}
+
+/** 是否已登录 */
+export function isLoggedIn(): boolean {
+  return !!getAuthToken()
+}
 
 // 创建 axios 实例
 const service: AxiosInstance = axios.create({
@@ -14,11 +46,14 @@ const service: AxiosInstance = axios.create({
 // 请求拦截器
 service.interceptors.request.use(
   (config) => {
-    console.log('发送请求:', config.url, config.data)
+    // 添加Token到请求头
+    const token = getAuthToken()
+    if (token) {
+      config.headers.Authorization = `Bearer ${token}`
+    }
     return config
   },
   (error) => {
-    console.error('请求错误:', error)
     return Promise.reject(error)
   }
 )
@@ -26,8 +61,18 @@ service.interceptors.request.use(
 // 响应拦截器
 service.interceptors.response.use(
   (response: AxiosResponse<ApiResponse<any>>) => {
-    console.log('收到响应:', response.config.url, response.data)
     const res = response.data
+
+    // 401未登录 -> 跳转登录页
+    if (res.code === 401) {
+      clearAuthToken()
+      // 避免在登录页重复跳转
+      if (!window.location.pathname.includes('/login')) {
+        toast.error(res.msg || '登录已过期，请重新登录')
+        window.location.href = '/login'
+      }
+      return Promise.reject(new Error(res.msg || '未登录'))
+    }
 
     // 特殊处理：1001是滑块验证码，需要业务代码自己处理，不在这里拦截
     if (res.code === 1001) {
@@ -37,7 +82,7 @@ service.interceptors.response.use(
     // 如果响应码不是 0 或 200，认为是错误
     if (res.code !== 0 && res.code !== 200) {
       const errorMsg = res.msg || res.message || '请求失败'
-      ElMessage.error(errorMsg)
+      toast.error(errorMsg)
       const error = new Error(errorMsg)
       // 标记这个错误已经显示过消息，避免重复提示
       ;(error as any).messageShown = true
@@ -47,10 +92,9 @@ service.interceptors.response.use(
     return response // 保持返回完整的 AxiosResponse
   },
   (error) => {
-    console.error('响应错误:', error)
     // 只有在错误消息未显示过时才弹出提示
     if (!(error as any).messageShown) {
-      ElMessage.error(error.message || '网络请求失败')
+      toast.error(error.message || '网络请求失败')
     }
     return Promise.reject(error)
   }

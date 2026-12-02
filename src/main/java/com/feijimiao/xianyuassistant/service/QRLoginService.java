@@ -14,6 +14,9 @@ public interface QRLoginService {
      * 生成二维码
      */
     QRLoginResponse generateQRCode();
+
+    /** 为指定账号生成更新 Cookie 用的二维码；null 表示新增账号。 */
+    QRLoginResponse generateQRCode(Long targetAccountId);
     
     /**
      * 获取会话状态
