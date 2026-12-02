@@ -3,6 +3,7 @@
 <div align="center">
 
 ![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)
+![Version](https://img.shields.io/badge/version-4.0.0-blue.svg)
 ![Java](https://img.shields.io/badge/Java-21-orange.svg)
 ![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.5.7-brightgreen.svg)
 ![Vue](https://img.shields.io/badge/Vue-3.5-green.svg)
@@ -99,10 +100,15 @@
 
 ### 方式一：Docker部署（推荐）
 
+镜像地址：`iamlzy024/xianyuassistant`（[Docker Hub](https://hub.docker.com/r/iamlzy024/xianyuassistant)）
+
 #### 环境要求
 - Docker 20.10+
+- 镜像支持 `linux/amd64` 和 `linux/arm64`，Docker 会自动选择当前设备架构
 
-#### 一键部署脚本
+#### 快速启动
+
+固定版本（生产环境推荐）：
 
 **Linux/Mac**:
 ```bash
@@ -112,7 +118,7 @@ docker run -d \
   -v $(pwd)/data/dbdata:/app/dbdata \
   -v $(pwd)/data/logs:/app/logs \
   --restart unless-stopped \
-  iamlzy/xianyuassistant:latest
+  iamlzy024/xianyuassistant:4.0.0
 ```
 
 **Windows PowerShell**:
@@ -123,8 +129,12 @@ docker run -d `
   -v ${PWD}/data/dbdata:/app/dbdata `
   -v ${PWD}/data/logs:/app/logs `
   --restart unless-stopped `
-  iamlzy/xianyuassistant:latest
+  iamlzy024/xianyuassistant:4.0.0
 ```
+
+如需始终使用最新版本，可将 `4.0.0` 替换为 `latest`。生产环境建议固定版本，避免升级时发生非预期变化。
+
+> 数据目录建议保持固定。上面的命令会在当前目录创建 `data/dbdata` 和 `data/logs`，请在升级时继续使用同一组物理机路径。
 
 #### 自定义配置
 
@@ -138,7 +148,7 @@ docker run -d \
   -v /your/path/dbdata:/app/dbdata \
   -v /your/path/logs:/app/logs \
   --restart unless-stopped \
-  iamlzy/xianyuassistant:latest
+  iamlzy024/xianyuassistant:4.0.0
 ```
 
 **配置项说明**:
@@ -146,24 +156,57 @@ docker run -d \
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
 | `-p 12400:12400` | 12400:12400 | 端口映射（物理机端口:容器端口） |
-| `-v /app/dbdata` | - | 数据库数据目录（SQLite + 向量数据库） |
-| `-v /app/logs` | - | 应用日志目录 |
-| `-e JAVA_OPTS` | -Xms256m -Xmx512m | JVM内存参数 |
-| `-e SERVER_PORT` | 12400 | Spring Boot服务端口（容器内部） |
+| `-v ...:/app/dbdata` | - | 数据库、向量数据和浏览器配置目录 |
+| `-v ...:/app/logs` | - | 应用日志目录 |
+| `-e JAVA_OPTS` | `-Xms256m -Xmx512m` | JVM 内存参数 |
+| `-e SERVER_PORT` | `12400` | Spring Boot 服务端口（容器内部） |
 
 > **数据目录说明**:
 > - `dbdata/xianyu_assistant.db` - SQLite数据库（账号、商品、订单、配置等）
 > - `dbdata/vectorstore.json` - 向量数据库（AI知识库向量数据）
-> - `logs/xianyu-assistant.log` - 应用运行日志
+> - `dbdata/browser_profiles/` - Playwright 扫码登录产生的浏览器配置
+> - `logs/YYYY-MM-DD/info.log`、`error.log`、`all.log` - 按日期归档的应用日志
 
 > ⚠️ **重要提示**:
 > - 容器内路径（`/app/dbdata` 和 `/app/logs`）不能修改
 > - 物理机路径一旦设置不要随意更改，否则会导致数据丢失
 > - 升级版本时请使用相同的物理机路径，确保数据正确迁移
+> - 如修改 `SERVER_PORT`，端口映射也要同步修改，例如 `-e SERVER_PORT=12401 -p 12401:12401`
+> - AI API Key、邮箱通知等配置保存在系统设置中，不需要通过 Docker 环境变量注入
+> - `-p 12400:12400` 会监听所有网卡；仅本机使用可改为 `-p 127.0.0.1:12400:12400`
+
+#### 可选：Docker Compose
+
+在空目录中创建 `compose.yaml`：
+
+```yaml
+services:
+  xianyu-assistant:
+    image: iamlzy024/xianyuassistant:4.0.0
+    container_name: xianyu-assistant
+    ports:
+      - "12400:12400"
+    environment:
+      JAVA_OPTS: "-Xms256m -Xmx512m"
+      SERVER_PORT: "12400"
+    volumes:
+      - ./data/dbdata:/app/dbdata
+      - ./data/logs:/app/logs
+    restart: unless-stopped
+```
+
+启动：
+
+```bash
+docker compose up -d
+```
 
 #### 常用命令
 
 ```bash
+# 查看运行状态
+docker ps --filter name=xianyu-assistant
+
 # 启动服务
 docker start xianyu-assistant
 
@@ -176,12 +219,28 @@ docker logs -f xianyu-assistant
 # 重启服务
 docker restart xianyu-assistant
 
-# 更新到最新版本
-docker pull iamlzy/xianyuassistant:latest
+# 更新固定版本（将 4.0.1 替换为实际新版本号）
+docker pull iamlzy024/xianyuassistant:4.0.1
 docker stop xianyu-assistant
 docker rm xianyu-assistant
-# 然后重新执行 docker run 命令
+# 重新执行 docker run，并将镜像版本改为新版本号
+
+# 更新 latest 标签
+docker pull iamlzy024/xianyuassistant:latest
+docker stop xianyu-assistant
+docker rm xianyu-assistant
+# 重新执行 docker run，镜像保持 :latest
+
+# 使用 Docker Compose 更新
+# 先修改 compose.yaml 中的 image 版本（或保持 :latest）
+docker compose pull
+docker compose up -d
+
+# 验证服务是否可访问
+curl -I http://127.0.0.1:12400
 ```
+
+> 升级或迁移前建议先停止容器，并完整备份 `dbdata` 目录。`logs` 目录可按需归档。
 
 #### 访问系统
 
@@ -193,7 +252,8 @@ docker rm xianyu-assistant
 
 #### 环境要求
 - Java 21+
-- SQLite 3.42.0+
+- Node.js 20.19+ 或 22.12+（仅构建前端时需要）
+- 无需单独安装 SQLite，项目已内置 SQLite JDBC 驱动
 
 #### 构建JAR包
 
@@ -204,7 +264,7 @@ cd XianYuAssistant
 
 # 构建前端
 cd vue-code
-npm install
+npm ci
 npm run build
 
 # 构建后端
@@ -212,17 +272,25 @@ cd ..
 ./mvnw clean package -DskipTests
 ```
 
+Windows 用户可将最后一步替换为：
+
+```powershell
+.\mvnw.cmd clean package -DskipTests
+```
+
 #### 启动服务
 
 ```bash
-java -jar target/XianYuAssistant-1.1.0.jar
+java -jar target/XianYuAssistant-4.0.0.jar
 ```
 
 #### 自定义配置
 
 ```bash
-java -Xms256m -Xmx512m -Dserver.port=12400 -jar target/XianYuAssistant-1.1.0.jar
+java -Xms256m -Xmx512m -Dserver.port=12400 -jar target/XianYuAssistant-4.0.0.jar
 ```
+
+> 请在项目根目录启动 JAR。程序使用相对路径 `dbdata/` 和 `logs/`，从其他目录启动会在该目录重新创建数据文件。
 
 #### 访问系统
 
@@ -398,6 +466,19 @@ java -Xms256m -Xmx512m -Dserver.port=12400 -jar target/XianYuAssistant-1.1.0.jar
 ---
 
 ## 📝 更新日志
+
+### v4.0.0 (2026-12-02)
+
+**🚀 发布与部署**
+- Docker 镜像更新为 `iamlzy024/xianyuassistant:4.0.0` / `latest`
+- 提供 `linux/amd64` 与 `linux/arm64` 双架构镜像
+- 修正 JAR 部署文档中的版本号、构建命令和数据目录说明
+
+**🔧 核心修复**
+- 修复自动发货图片发送、ACK 超时和自动确认发货链路
+- 修复兜底 API 发货在 SKU、多件商品和失败记录场景下的闭环处理
+- 修复连接管理操作日志时间显示为 `Invalid Date` 的问题
+- 优化凭证刷新与 Cookie 保活操作日志，减少重复记录
 
 ### v1.1.0 (2026-04-28)
 
