@@ -121,6 +121,22 @@ public class ItemController {
             return ResultObject.failed("更新失败: " + e.getMessage());
         }
     }
+
+    @PostMapping("/updateAutoBargainFreeShipping")
+    public ResultObject<String> updateAutoBargainFreeShipping(@RequestBody java.util.Map<String, Object> params) {
+        try {
+            Long accountId = Long.parseLong(params.get("xianyuAccountId").toString());
+            String xyGoodsId = params.get("xyGoodsId").toString();
+            Integer autoBargainFreeShipping = Integer.parseInt(params.get("autoBargainFreeShipping").toString());
+            log.info("更新拼一刀自动免拼状态: xianyuAccountId={}, xyGoodsId={}, autoBargainFreeShipping={}",
+                    accountId, xyGoodsId, autoBargainFreeShipping);
+            autoDeliveryService.updateAutoBargainFreeShipping(accountId, xyGoodsId, autoBargainFreeShipping);
+            return ResultObject.success("更新成功");
+        } catch (Exception e) {
+            log.error("更新拼一刀自动免拼状态失败", e);
+            return ResultObject.failed("更新失败: " + e.getMessage());
+        }
+    }
     
     /**
      * 更新商品自动回复状态

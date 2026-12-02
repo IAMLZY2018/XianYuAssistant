@@ -4,6 +4,19 @@ package com.feijimiao.xianyuassistant.service;
  * WebSocket服务接口
  */
 public interface WebSocketService {
+
+    com.feijimiao.xianyuassistant.enums.WsSendStatus sendMessageAwaitAck(Long accountId, String cid, String toId, String text);
+
+    com.feijimiao.xianyuassistant.enums.WsSendStatus sendImageMessageAwaitAck(Long accountId, String cid, String toId,
+                                                                              String imageUrl, int width, int height);
+
+    void forceStopForRiskControl(Long accountId, String reason);
+
+    void startAccountsStaggeredAsync(java.util.List<Long> accountIds);
+
+    /** 在专用启动线程中错峰启动账号，并在每个账号处理后回调进度。 */
+    java.util.concurrent.Future<?> startAccountsStaggeredAsync(java.util.List<Long> accountIds,
+            java.util.function.Consumer<Long> onAccountProcessed, Runnable onComplete);
     
     /**
      * 启动WebSocket连接
@@ -42,6 +55,15 @@ public interface WebSocketService {
      * 停止所有WebSocket连接
      */
     void stopAllWebSockets();
+
+    /** 返回当前已知 WebSocket 客户端的在线状态快照。 */
+    java.util.Map<Long, Boolean> getAllConnectionStates();
+
+    /** 建立删除隔离，阻止账号在删除期间被启动或重连。 */
+    boolean beginStopping(Long accountId);
+
+    /** 删除流程结束后释放账号删除隔离。 */
+    void endStopping(Long accountId);
     
     /**
      * 发送消息

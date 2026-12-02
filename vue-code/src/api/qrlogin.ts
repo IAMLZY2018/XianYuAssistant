@@ -1,11 +1,12 @@
 import { request } from '@/utils/request'
 import type { ApiResponse, QRLoginSession } from '@/types'
 
-// 生成二维码
-export function generateQRCode() {
+// 生成二维码；更新已有账号时传入目标账号 ID，由后端校验 UNB 后再保存。
+export function generateQRCode(targetAccountId?: number) {
   return request<QRLoginSession>({
     url: '/qrlogin/generate',
-    method: 'POST'
+    method: 'POST',
+    data: targetAccountId === undefined ? {} : { targetAccountId }
   })
 }
 

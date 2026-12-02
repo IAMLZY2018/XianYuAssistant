@@ -1,7 +1,14 @@
 <script setup lang="ts">
 import { ref, watch, computed, onMounted, onUnmounted, onBeforeUnmount } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { getConnectionStatus, startConnection, stopConnection } from '@/api/websocket'
+import {
+  clearAccountRisk,
+  getBatchConnectionStatus,
+  getConnectionStatus,
+  startConnection,
+  stopConnection,
+  type BatchConnectionStatus
+} from '@/api/websocket'
 import { queryOperationLogs, type OperationLog } from '@/api/operation-log'
 import { getAccountList } from '@/api/account'
 import { showSuccess, showError, showInfo } from '@/utils'
@@ -29,7 +36,7 @@ interface ConnectionStatus {
   xianyuAccountId: number
   connected: boolean
   status: string
-  cookieStatus?: number
+  cookieStatus?: number | null
   cookieText?: string
   mH5Tk?: string
   mh5Tk?: string
@@ -65,10 +72,31 @@ onMounted(() => {
 })
 onUnmounted(() => { window.removeEventListener('resize', checkScreenSize) })
 
-const connectionStatus = ref<ConnectionStatus | null>(null)
+const credentialDetails = ref<ConnectionStatus | null>(null)
+const riskStatus = ref<BatchConnectionStatus | null>(null)
 const statusLoading = ref(false)
 const operationLogs = ref<OperationLog[]>([])
 let statusInterval: number | null = null
+let credentialRequestSeq = 0
+
+const connectionStatus = computed<ConnectionStatus | null>(() => {
+  const summary = riskStatus.value
+  const details = credentialDetails.value
+  if (!summary && !details) return null
+  return {
+    xianyuAccountId: accountId.value || details?.xianyuAccountId || 0,
+    connected: summary?.connected ?? details?.connected ?? false,
+    status: details?.status || (summary?.connected ? '已连接' : '未连接'),
+    cookieStatus: summary?.cookieStatus ?? details?.cookieStatus,
+    cookieText: details?.cookieText,
+    mH5Tk: details?.mH5Tk,
+    mh5Tk: details?.mh5Tk,
+    websocketToken: details?.websocketToken,
+    tokenExpireTime: summary?.tokenExpireTime ?? details?.tokenExpireTime,
+    autoDeliveryOn: summary?.autoDeliveryOn ?? details?.autoDeliveryOn,
+    autoReplyOn: summary?.autoReplyOn ?? details?.autoReplyOn
+  }
+})
 
 const showManualUpdateCookieDialog = ref(false)
 const showQRUpdateDialog = ref(false)
@@ -76,19 +104,38 @@ const showCaptchaGuideDialog = ref(false)
 const showCredentialSection = ref(false)
 
 const loadConnectionStatus = async (silent = false) => {
-  if (!accountId.value) return
+  const requestedAccountId = accountId.value
+  if (!requestedAccountId) return
+  const requestSeq = ++credentialRequestSeq
   if (!silent) statusLoading.value = true
   try {
-    const response = await getConnectionStatus(accountId.value)
+    const response = await getConnectionStatus(requestedAccountId)
+    if (requestSeq !== credentialRequestSeq || accountId.value !== requestedAccountId) return
     if (response.code === 0 || response.code === 200) {
-      connectionStatus.value = response.data as ConnectionStatus
+      credentialDetails.value = response.data as ConnectionStatus
     } else {
       throw new Error(response.msg || '获取连接状态失败')
     }
   } catch (error: any) {
     console.error('加载状态失败:', error.message)
   } finally {
-    statusLoading.value = false
+    if (requestSeq === credentialRequestSeq) statusLoading.value = false
+  }
+}
+
+const loadRiskStatus = async () => {
+  const requestedAccountId = accountId.value
+  if (!requestedAccountId) return
+  try {
+    const response = await getBatchConnectionStatus()
+    if (accountId.value !== requestedAccountId) return
+    if (response.code === 0 || response.code === 200) {
+      riskStatus.value = (response.data || []).find(
+        item => Number(item.xianyuAccountId) === requestedAccountId
+      ) || null
+    }
+  } catch (error: any) {
+    console.error('加载风控状态失败:', error.message)
   }
 }
 
@@ -117,7 +164,8 @@ const handleStartConnection = async () => {
   try {
     const response = await startConnection(accountId.value)
     if (response.code === 0 || response.code === 200) {
-      await loadConnectionStatus()
+      await loadRiskStatus()
+      if (showCredentialSection.value) await loadConnectionStatus()
       toast.info('1、请勿使用闲鱼网页版进行消息回复，不然容易触发风控；2、刚开始使用会掉线且无法自动刷新的情况，属于正常，多挂几天就好了；3、有问题可以在"系统设置"->"关于"加入交流群；')
     } else if (response.code === 1001 && response.data?.needCaptcha) {
       showCaptchaGuideDialog.value = true
@@ -142,7 +190,8 @@ const handleStopConnection = async () => {
     const response = await stopConnection(accountId.value)
     if (response.code === 0 || response.code === 200) {
       showSuccess('连接已断开')
-      await loadConnectionStatus()
+      await loadRiskStatus()
+      if (showCredentialSection.value) await loadConnectionStatus()
     } else {
       throw new Error(response.msg || '断开连接失败')
     }
@@ -154,16 +203,42 @@ const handleStopConnection = async () => {
 }
 
 const handleRefresh = async () => {
-  await Promise.all([loadConnectionStatus(), loadOperationLogs()])
+  await Promise.all([
+    loadRiskStatus(),
+    loadOperationLogs(),
+    showCredentialSection.value ? loadConnectionStatus() : Promise.resolve()
+  ])
   showInfo('状态已刷新')
 }
 
 const handleManualUpdateCookieSuccess = async () => {
-  await loadConnectionStatus()
+  await loadRiskStatus()
+  if (showCredentialSection.value) await loadConnectionStatus()
 }
 
 const handleQRUpdateSuccess = async () => {
-  await loadConnectionStatus()
+  await loadRiskStatus()
+  if (showCredentialSection.value) await loadConnectionStatus()
+}
+
+const handleClearRisk = async () => {
+  if (!accountId.value) return
+  try {
+    await showConfirm('解除风控后该账号会恢复自动化操作，确定继续吗？', '确认解除风控')
+  } catch {
+    return
+  }
+  try {
+    const response = await clearAccountRisk(accountId.value, '管理员手动解除风控')
+    if (response.code !== 0 && response.code !== 200) {
+      throw new Error(response.msg || '解除风控失败')
+    }
+    if (response.data === false) throw new Error('风控状态未能解除')
+    showSuccess('风控状态已解除')
+    await loadRiskStatus()
+  } catch (error: any) {
+    showError('解除风控失败: ' + error.message)
+  }
 }
 
 const handleCaptchaConfirm = () => {
@@ -175,13 +250,13 @@ const handleBack = () => {
   router.push('/connection')
 }
 
-const getCookieStatusText = (status?: number) => {
+const getCookieStatusText = (status?: number | null) => {
   if (status === undefined || status === null) return '未知'
   const map: Record<number, string> = { 1: '有效', 2: '过期', 3: '失效' }
   return map[status] || '未知'
 }
 
-const getCookieStatusColor = (status?: number) => {
+const getCookieStatusColor = (status?: number | null) => {
   if (status === 1) return '#30D158'
   if (status === 2) return '#FF9F0A'
   if (status === 3) return '#FF453A'
@@ -248,19 +323,26 @@ const copyToClipboard = (text: string) => {
 }
 
 watch(accountId, (newId) => {
+  credentialRequestSeq++
+  credentialDetails.value = null
+  riskStatus.value = null
+  operationLogs.value = []
   if (newId) {
     loadAccountName()
-    loadConnectionStatus()
+    loadRiskStatus()
     loadOperationLogs()
+    if (showCredentialSection.value) loadConnectionStatus()
     if (statusInterval) clearInterval(statusInterval)
     statusInterval = window.setInterval(() => {
       if (accountId.value) {
-        loadConnectionStatus(true)
+        loadRiskStatus()
         loadOperationLogs()
       }
     }, 10000)
   } else {
-    connectionStatus.value = null
+    credentialRequestSeq++
+    credentialDetails.value = null
+    riskStatus.value = null
     operationLogs.value = []
     if (statusInterval) {
       clearInterval(statusInterval)
@@ -268,6 +350,16 @@ watch(accountId, (newId) => {
     }
   }
 }, { immediate: true })
+
+watch(showCredentialSection, (opened) => {
+  if (opened) {
+    void loadConnectionStatus()
+  } else {
+    credentialRequestSeq++
+    statusLoading.value = false
+    credentialDetails.value = null
+  }
+})
 
 onBeforeUnmount(() => {
   if (statusInterval) clearInterval(statusInterval)
@@ -294,6 +386,19 @@ onBeforeUnmount(() => {
     <div class="page__scroll" :class="{ 'page__scroll--loading': statusLoading }">
       <div v-if="connectionStatus" class="page__body">
         <div v-if="accountName" class="page__account-name">{{ accountName }}</div>
+        <div v-if="riskStatus?.riskLevel === 'RISK_BLOCKED'" class="page-risk-alert" role="alert">
+          <div class="page-risk-alert__copy">
+            <strong>账号已被风控拦截</strong>
+            <span>{{ riskStatus.riskReason || '系统检测到异常操作，自动化任务已暂停。' }}</span>
+          </div>
+          <button class="page-risk-alert__action" :disabled="statusLoading" @click="handleClearRisk">解除风控</button>
+        </div>
+        <div v-else-if="riskStatus?.riskLevel === 'COOLDOWN'" class="page-risk-alert page-risk-alert--cooldown" role="status">
+          <div class="page-risk-alert__copy">
+            <strong>账号处于风控冷却中</strong>
+            <span>{{ riskStatus.riskReason || '部分自动化操作暂时受限。' }}</span>
+          </div>
+        </div>
         <div class="cap-section">
           <div class="cap-card" :class="canSyncGoods ? 'cap-card--ok' : 'cap-card--err'">
             <div class="cap-card__dot"></div>
@@ -549,6 +654,49 @@ onBeforeUnmount(() => {
   padding: 16px;
   padding-bottom: 32px;
 }
+
+.page-risk-alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid rgba(198, 40, 40, .24);
+  border-radius: 14px;
+  color: #8f1d1d;
+  background: rgba(255, 69, 58, .09);
+}
+
+.page-risk-alert--cooldown {
+  border-color: rgba(255, 159, 10, .28);
+  color: #8a5200;
+  background: rgba(255, 159, 10, .10);
+}
+
+.page-risk-alert__copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.page-risk-alert__copy strong { font-size: 13px; }
+.page-risk-alert__copy span { overflow-wrap: anywhere; }
+
+.page-risk-alert__action {
+  flex-shrink: 0;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 10px;
+  color: #fff;
+  background: #c62828;
+  font: inherit;
+  font-size: 12px;
+}
+
+.page-risk-alert__action:disabled { opacity: .55; }
 
 .page__empty {
   flex: 1;

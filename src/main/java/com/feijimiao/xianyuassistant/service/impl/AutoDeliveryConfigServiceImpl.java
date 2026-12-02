@@ -22,10 +22,22 @@ public class AutoDeliveryConfigServiceImpl implements AutoDeliveryConfigService 
     
     @Autowired
     private XianyuGoodsAutoDeliveryConfigMapper autoDeliveryConfigMapper;
+
+    @Autowired
+    private com.feijimiao.xianyuassistant.mapper.XianyuKamiConfigMapper kamiConfigMapper;
+
+    @Autowired
+    private com.feijimiao.xianyuassistant.mapper.XianyuAccountMapper accountMapper;
     
     @Override
     public ResultObject<AutoDeliveryConfigRespDTO> saveOrUpdateConfig(AutoDeliveryConfigReqDTO reqDTO) {
         try {
+            if (reqDTO.getXianyuAccountId() == null || reqDTO.getXianyuAccountId() <= 0
+                    || accountMapper.selectById(reqDTO.getXianyuAccountId()) == null) {
+                return ResultObject.validateFailed("闲鱼账号不存在");
+            }
+            KamiConfigOwnershipValidator.validate(reqDTO.getXianyuAccountId(), reqDTO.getDeliveryMode(),
+                    reqDTO.getKamiConfigIds(), kamiConfigMapper);
             String skuId = reqDTO.getSkuId();
             XianyuGoodsAutoDeliveryConfig existingConfig = null;
             if (skuId != null && !skuId.isEmpty()) {
@@ -53,6 +65,9 @@ public class AutoDeliveryConfigServiceImpl implements AutoDeliveryConfigService 
                 config.setXianyuGoodsId(reqDTO.getXianyuGoodsId());
                 if (reqDTO.getAutoConfirmShipment() != null) {
                     config.setAutoConfirmShipment(reqDTO.getAutoConfirmShipment());
+                }
+                if (reqDTO.getAutoBargainFreeShipping() != null) {
+                    config.setAutoBargainFreeShipping(reqDTO.getAutoBargainFreeShipping());
                 }
                 
                 autoDeliveryConfigMapper.updateById(config);

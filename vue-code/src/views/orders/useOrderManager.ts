@@ -1,21 +1,26 @@
 import { ref, reactive, computed, onMounted, nextTick } from 'vue'
+import { useRoute } from 'vue-router'
+import { storeToRefs } from 'pinia'
 import { queryDeliveryRecordList, confirmShipment } from '@/api/order'
-import { getAccountList } from '@/api/account'
 import { getGoodsList, type GoodsItemWithConfig } from '@/api/goods'
 import type { DeliveryRecordVO, DeliveryRecordQueryReq } from '@/api/order'
-import type { Account } from '@/types'
 import { showSuccess, showError, showConfirm, showInfo } from '@/utils'
 import { formatTime } from '@/utils'
+import { useAccountStore } from '@/stores/account'
 
 export interface DeliveryRecordItem extends DeliveryRecordVO {
   confirming?: boolean
 }
 
 export function useOrderManager() {
+  const route = useRoute()
+  const accountStore = useAccountStore()
+  const { accounts, currentAccountId } = storeToRefs(accountStore)
   const loading = ref(false)
   const orderList = ref<DeliveryRecordItem[]>([])
   const total = ref(0)
-  const accounts = ref<Account[]>([])
+  let orderRequestSeq = 0
+  let goodsRequestSeq = 0
 
   const goodsList = ref<GoodsItemWithConfig[]>([])
   const goodsTotal = ref(0)
@@ -41,12 +46,19 @@ export function useOrderManager() {
 
   const loadAccounts = async () => {
     try {
-      const response = await getAccountList()
-      if (response.code === 0 || response.code === 200) {
-        accounts.value = response.data?.accounts || []
-        if (accounts.value.length > 0 && !queryParams.xianyuAccountId) {
-          queryParams.xianyuAccountId = accounts.value[0]?.id
-        }
+      await accountStore.fetchAccounts()
+      const queryValue = Array.isArray(route.query.accountId) ? route.query.accountId[0] : route.query.accountId
+      const queryId = queryValue ? Number(queryValue) : null
+      if (queryId && accounts.value.some(account => Number(account.id) === queryId)) {
+        accountStore.setCurrentAccountId(queryId)
+      } else {
+        accountStore.ensureValidSelection()
+      }
+      queryParams.xianyuAccountId = currentAccountId.value ?? undefined
+      if (currentAccountId.value) {
+        await Promise.all([loadGoods(), loadOrders()])
+      } else {
+        clearAccountData()
       }
     } catch (error: any) {
       console.error('加载账号列表失败:', error)
@@ -54,6 +66,8 @@ export function useOrderManager() {
   }
 
   const handleAccountChange = () => {
+    accountStore.setCurrentAccountId(queryParams.xianyuAccountId ?? null)
+    queryParams.xianyuAccountId = currentAccountId.value ?? undefined
     queryParams.pageNum = 1
     queryParams.keyword = undefined
     selectedGoodsId.value = null
@@ -65,19 +79,26 @@ export function useOrderManager() {
 
   const loadGoods = async () => {
     if (!queryParams.xianyuAccountId) {
+      goodsRequestSeq++
+      goodsList.value = []
+      goodsTotal.value = 0
+      goodsLoading.value = false
       return
     }
 
+    const accountId = queryParams.xianyuAccountId
+    const requestSeq = ++goodsRequestSeq
     goodsLoading.value = true
     try {
       const params = {
-        xianyuAccountId: queryParams.xianyuAccountId,
+        xianyuAccountId: accountId,
         onlyOnSale: onlyOnSale.value,
         pageNum: goodsCurrentPage.value,
         pageSize: 20
       }
 
       const response = await getGoodsList(params)
+      if (requestSeq !== goodsRequestSeq || accountId !== currentAccountId.value) return
       if (response.code === 0 || response.code === 200) {
         if (goodsCurrentPage.value === 1) {
           goodsList.value = response.data?.itemsWithConfig || []
@@ -91,9 +112,12 @@ export function useOrderManager() {
       }
     } catch (error: any) {
       console.error('加载商品列表失败:', error)
-      goodsList.value = []
+      if (requestSeq === goodsRequestSeq && accountId === currentAccountId.value) {
+        goodsList.value = []
+        goodsTotal.value = 0
+      }
     } finally {
-      goodsLoading.value = false
+      if (requestSeq === goodsRequestSeq) goodsLoading.value = false
     }
   }
 
@@ -158,9 +182,19 @@ export function useOrderManager() {
   }
 
   const loadOrders = async () => {
+    if (!queryParams.xianyuAccountId) {
+      orderRequestSeq++
+      orderList.value = []
+      total.value = 0
+      loading.value = false
+      return
+    }
+    const accountId = queryParams.xianyuAccountId
+    const requestSeq = ++orderRequestSeq
     loading.value = true
     try {
       const response = await queryDeliveryRecordList(queryParams)
+      if (requestSeq !== orderRequestSeq || accountId !== currentAccountId.value) return
       orderList.value = (response.data?.records || []).map(item => ({
         ...item,
         confirming: false
@@ -172,10 +206,25 @@ export function useOrderManager() {
       if (!error.messageShown) {
         showError('查询发货记录失败: ' + (error.message || '未知错误'))
       }
-      orderList.value = []
+      if (requestSeq === orderRequestSeq && accountId === currentAccountId.value) {
+        orderList.value = []
+        total.value = 0
+      }
     } finally {
-      loading.value = false
+      if (requestSeq === orderRequestSeq) loading.value = false
     }
+  }
+
+  const clearAccountData = () => {
+    orderRequestSeq++
+    goodsRequestSeq++
+    queryParams.xianyuAccountId = undefined
+    orderList.value = []
+    total.value = 0
+    goodsList.value = []
+    goodsTotal.value = 0
+    loading.value = false
+    goodsLoading.value = false
   }
 
   const handleReset = () => {

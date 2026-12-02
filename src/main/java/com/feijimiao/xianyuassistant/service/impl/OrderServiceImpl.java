@@ -17,6 +17,7 @@ import com.feijimiao.xianyuassistant.service.AccountService;
 import com.feijimiao.xianyuassistant.service.OrderService;
 import com.feijimiao.xianyuassistant.service.delivery.DeliveryContext;
 import com.feijimiao.xianyuassistant.service.delivery.DeliveryStrategyResolver;
+import com.feijimiao.xianyuassistant.utils.SensitiveMaskUtils;
 import com.feijimiao.xianyuassistant.utils.XianyuApiCallUtils;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -124,14 +125,17 @@ public class OrderServiceImpl implements OrderService {
 
             if (!result.isSuccess()) {
                 String errorMsg = result.getErrorMessage();
-                log.error("【账号{}】❌ 闲鱼新发货API失败: {}", accountId, errorMsg);
+                log.error("【账号{}】❌ 闲鱼新发货API失败: {}", accountId, SensitiveMaskUtils.maskText(errorMsg));
 
                 if (result.isTokenExpired()) {
-                    return "令牌过期，请稍后重试或手动更新Cookie";
+                    log.error("【账号{}】虚拟发货失败：Cookie/令牌已过期，需更新Cookie后重试: orderId={}",
+                            accountId, orderId);
+                    return null;
                 }
 
-                if (errorMsg != null && errorMsg.contains("ORDER_ALREADY_DELIVERY")) {
-                    log.info("【账号{}】订单已发货(ORDER_ALREADY_DELIVERY)，视为成功: orderId={}", accountId, orderId);
+                if (errorMsg != null && (errorMsg.contains("ORDER_ALREADY_DELIVERY")
+                        || errorMsg.contains("已发货成功"))) {
+                    log.info("【账号{}】订单已发货，视为虚拟发货成功: orderId={}", accountId, orderId);
                     return "虚拟发货成功(已发货)";
                 }
 
@@ -167,7 +171,7 @@ public class OrderServiceImpl implements OrderService {
             Map<String, Object> dataMap = new HashMap<>();
             dataMap.put("orderId", orderId);
             dataMap.put("tradeText", "");
-            dataMap.put("picList", new String[0]);
+            dataMap.put("picList", new ArrayList<>());
             dataMap.put("newUnconsign", true);
             
             log.info("【账号{}】data参数: {}", accountId, dataMap);
@@ -181,14 +185,18 @@ public class OrderServiceImpl implements OrderService {
             
             if (!result.isSuccess()) {
                 String errorMsg = result.getErrorMessage();
-                log.error("【账号{}】❌ 闲鱼API确认发货失败: {}", accountId, errorMsg);
+                log.error("【账号{}】❌ 闲鱼API确认发货失败: {}",
+                        accountId, SensitiveMaskUtils.maskText(errorMsg));
                 
                 if (result.isTokenExpired()) {
-                    return "令牌过期，请稍后重试或手动更新Cookie";
+                    log.error("【账号{}】确认发货失败：Cookie/令牌已过期，需更新Cookie后重试: orderId={}",
+                            accountId, orderId);
+                    return null;
                 }
 
-                if (errorMsg != null && errorMsg.contains("ORDER_ALREADY_DELIVERY")) {
-                    log.info("【账号{}】订单已发货(ORDER_ALREADY_DELIVERY)，视为确认成功: orderId={}", accountId, orderId);
+                if (errorMsg != null && (errorMsg.contains("ORDER_ALREADY_DELIVERY")
+                        || errorMsg.contains("已发货成功"))) {
+                    log.info("【账号{}】订单已发货，视为确认成功: orderId={}", accountId, orderId);
                     return "确认发货成功(已发货)";
                 }
                 
@@ -454,10 +462,24 @@ public class OrderServiceImpl implements OrderService {
 
         int deliveryMode = deliveryConfig.getDeliveryMode() != null ? deliveryConfig.getDeliveryMode() : 1;
 
+        // 从订单记录中获取 sId 和 buyerUserName，供卡密发货策略使用
+        XianyuGoodsOrder existingOrder = orderMapper.selectByAccountIdAndOrderId(accountId, orderId);
+        String sId = null;
+        String buyerUserName = null;
+        if (existingOrder != null) {
+            sId = existingOrder.getSid();
+            buyerUserName = existingOrder.getBuyerUserName();
+        }
+        if (sId == null || sId.isEmpty()) {
+            sId = orderId; // fallback
+        }
+
         DeliveryContext ctx = DeliveryContext.builder()
                 .accountId(accountId)
                 .xyGoodsId(xyGoodsId)
                 .orderId(orderId)
+                .sId(sId)
+                .buyerUserName(buyerUserName)
                 .deliveryConfig(deliveryConfig)
                 .build();
 
@@ -481,9 +503,8 @@ public class OrderServiceImpl implements OrderService {
         String result = consignDummyDelivery(accountId, orderId, content, imageUrls);
 
         if (result != null) {
-            XianyuGoodsOrder existing = orderMapper.selectByAccountIdAndOrderId(accountId, orderId);
-            if (existing != null) {
-                orderMapper.updateStateAndContent(existing.getId(), 1, content);
+            if (existingOrder != null) {
+                orderMapper.updateStateAndContent(existingOrder.getId(), 1, content);
                 orderMapper.updateConfirmState(accountId, orderId);
                 log.info("【账号{}】凭证发货成功，已更新订单状态: orderId={}", accountId, orderId);
             } else {
@@ -501,5 +522,131 @@ public class OrderServiceImpl implements OrderService {
         }
 
         return result;
+    }
+
+    private static final String FREE_SHIPPING_API = "mtop.idle.groupon.activity.seller.freeshipping";
+    private static final int FREE_SHIPPING_MAX_ATTEMPTS = 4;
+    private static final List<String> FREE_SHIPPING_NO_RETRY_ERRORS = List.of(
+            "GROUPON_ACTIVITY_ITEM_CHECK_ERROR",
+            "ITEM_NOT_FOUND",
+            "ITEM_DELETED",
+            "ORDER_NOT_EXIST",
+            "BUYER_NOT_EXIST",
+            "ORDER_STATUS_ERROR"
+    );
+
+    long freeShippingRetryDelayMs = 1500L;
+
+    @Override
+    public FreeShippingResult freeShippingBargainOrder(Long accountId, String orderId, String itemId, String buyerId) {
+        if (orderId == null || orderId.isBlank()
+                || itemId == null || itemId.isBlank()
+                || buyerId == null || buyerId.isBlank()) {
+            log.warn("【账号{}】免拼发货参数不完整: orderId={}, itemId={}, buyerId={}", accountId, orderId, itemId, buyerId);
+            return FreeShippingResult.fail("免拼发货缺少订单ID、商品ID或买家ID");
+        }
+
+        long itemIdNum;
+        long buyerIdNum;
+        try {
+            itemIdNum = Long.parseLong(itemId.trim());
+        } catch (NumberFormatException e) {
+            return FreeShippingResult.fail("免拼发货商品ID不是有效数字: " + itemId);
+        }
+        try {
+            buyerIdNum = Long.parseLong(buyerId.trim());
+        } catch (NumberFormatException e) {
+            return FreeShippingResult.fail("免拼发货买家ID不是有效数字: " + buyerId);
+        }
+
+        String cookieStr = accountService.getCookieByAccountId(accountId);
+        if (cookieStr == null || cookieStr.isEmpty()) {
+            log.error("【账号{}】未找到Cookie，无法调用免拼接口: orderId={}", accountId, orderId);
+            return FreeShippingResult.fail("未找到账号Cookie");
+        }
+
+        Map<String, Object> dataMap = new java.util.LinkedHashMap<>();
+        dataMap.put("bizOrderId", orderId.trim());
+        dataMap.put("itemId", itemIdNum);
+        dataMap.put("buyerId", buyerIdNum);
+
+        String lastError = "未知错误";
+        for (int attempt = 1; attempt <= FREE_SHIPPING_MAX_ATTEMPTS; attempt++) {
+            try {
+                log.info("【账号{}】调用拼一刀免拼接口[{}/{}]: orderId={}, itemId={}, buyerId={}",
+                        accountId, attempt, FREE_SHIPPING_MAX_ATTEMPTS, orderId, itemIdNum, buyerIdNum);
+
+                XianyuApiCallUtils.ApiCallResult result = xianyuApiCallUtils.callApiWithRetry(
+                        accountId,
+                        FREE_SHIPPING_API,
+                        dataMap,
+                        cookieStr
+                );
+
+                if (result.isSuccess()) {
+                    log.info("【账号{}】✅ 拼一刀免拼发货成功: orderId={}", accountId, orderId);
+                    return FreeShippingResult.ok("免拼发货成功");
+                }
+
+                String errorMsg = result.getErrorMessage() != null ? result.getErrorMessage() : "未知错误";
+                lastError = errorMsg;
+
+                if (errorMsg.contains("ORDER_ALREADY_DELIVERY") || errorMsg.contains("已发货成功")) {
+                    log.info("【账号{}】✅ 订单已发货，视为免拼成功: orderId={}, msg={}", accountId, orderId, errorMsg);
+                    return FreeShippingResult.alreadyDelivered(errorMsg);
+                }
+
+                if (isFreeShippingNoRetryError(errorMsg)) {
+                    log.warn("【账号{}】❌ 免拼接口返回不可恢复业务错误，停止重试: orderId={}, error={}", accountId, orderId, errorMsg);
+                    return FreeShippingResult.fail(errorMsg);
+                }
+
+                if (isGrouponTransientSyncError(errorMsg) && attempt < FREE_SHIPPING_MAX_ATTEMPTS) {
+                    log.info("【账号{}】免拼接口遇到团购实例暂未同步({})，等待后重试[{}/{}]: orderId={}",
+                            accountId, errorMsg, attempt + 1, FREE_SHIPPING_MAX_ATTEMPTS, orderId);
+                    sleepQuietly(freeShippingRetryDelayMs);
+                    String latestCookie = accountService.getCookieByAccountId(accountId);
+                    if (latestCookie != null && !latestCookie.isEmpty()) {
+                        cookieStr = latestCookie;
+                    }
+                    continue;
+                }
+
+                log.error("【账号{}】❌ 拼一刀免拼接口失败: orderId={}, error={}", accountId, orderId, errorMsg);
+                return FreeShippingResult.fail(errorMsg);
+            } catch (Exception e) {
+                lastError = "免拼接口调用异常: " + e.getMessage();
+                log.error("【账号{}】调用拼一刀免拼接口异常: orderId={}", accountId, orderId, e);
+                return FreeShippingResult.fail(lastError);
+            }
+        }
+
+        log.error("【账号{}】❌ 拼一刀免拼接口重试耗尽: orderId={}, lastError={}", accountId, orderId, lastError);
+        return FreeShippingResult.fail(lastError);
+    }
+
+    private boolean isFreeShippingNoRetryError(String errorMsg) {
+        String upper = errorMsg.toUpperCase();
+        for (String code : FREE_SHIPPING_NO_RETRY_ERRORS) {
+            if (upper.contains(code)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isGrouponTransientSyncError(String errorMsg) {
+        return errorMsg.toUpperCase().contains("GROUPON_INSTANCE_QUERY_ERROR");
+    }
+
+    private void sleepQuietly(long millis) {
+        if (millis <= 0) {
+            return;
+        }
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 }

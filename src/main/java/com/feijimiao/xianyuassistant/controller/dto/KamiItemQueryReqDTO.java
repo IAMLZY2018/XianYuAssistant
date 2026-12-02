@@ -4,6 +4,8 @@ import lombok.Data;
 
 @Data
 public class KamiItemQueryReqDTO {
+
+    private Long xianyuAccountId;
     
     private Long kamiConfigId;
     

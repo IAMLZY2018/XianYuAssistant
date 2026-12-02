@@ -63,7 +63,7 @@ public class AIChatController {
                 fixedMaterial = config.getFixedMaterial();
             }
             
-            String detailInfo = goodsInfoService.getDetailInfoByGoodsId(req.getGoodsId());
+            String detailInfo = goodsInfoService.getDetailInfoByGoodsId(req.getAccountId(), req.getGoodsId());
             if (detailInfo != null && !detailInfo.isEmpty()) {
                 goodsDetail = detailInfo;
             }
@@ -134,7 +134,7 @@ public class AIChatController {
 
     @PostMapping("/syncDetailToFixedMaterial")
     public ResultObject<?> syncDetailToFixedMaterial(@RequestBody FixedMaterialReqDTO req) {
-        String detailInfo = goodsInfoService.getDetailInfoByGoodsId(req.getGoodsId());
+        String detailInfo = goodsInfoService.getDetailInfoByGoodsId(req.getAccountId(), req.getGoodsId());
         if (detailInfo != null && !detailInfo.isEmpty()) {
             goodsConfigMapper.updateFixedMaterial(req.getAccountId(), req.getGoodsId(), detailInfo);
             return ResultObject.success(null);

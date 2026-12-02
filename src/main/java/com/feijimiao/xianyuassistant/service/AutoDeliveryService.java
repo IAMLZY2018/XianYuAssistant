@@ -80,6 +80,22 @@ public interface AutoDeliveryService {
     void updateAutoConfirmShipment(Long accountId, String xyGoodsId, Integer autoConfirmShipment);
 
     /**
+     * 更新拼一刀自动免拼开关
+     */
+    void updateAutoBargainFreeShipping(Long accountId, String xyGoodsId, Integer autoBargainFreeShipping);
+
+    /**
+     * 执行拼一刀「待刀成」阶段免拼动作（只调用一次免拼接口，绝不发卡也不调普通确认发货）
+     *
+     * @param recordId  订单记录ID
+     * @param accountId 账号ID
+     * @param xyGoodsId 闲鱼商品ID
+     * @param orderId   订单ID
+     * @param buyerId   买家ID
+     */
+    void executeBargainFreeShipping(Long recordId, Long accountId, String xyGoodsId, String orderId, String buyerId);
+
+    /**
      * 手动自定义发货（卖家手动输入内容发送）
      */
     ResultObject<String> manualDelivery(Long xianyuAccountId, String orderId, String content);

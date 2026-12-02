@@ -17,6 +17,7 @@ import com.feijimiao.xianyuassistant.utils.XianyuSignUtils;
 import lombok.extern.slf4j.Slf4j;
 import okhttp3.*;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Service;
 
 import java.net.URLEncoder;
@@ -57,6 +58,7 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
     private CookieRefreshService cookieRefreshService;
 
     @Autowired
+    @Lazy
     private AccountService accountService;
 
     @Autowired
@@ -64,6 +66,13 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
 
     @Autowired
     private EmailNotifyService emailNotifyService;
+
+    @Autowired
+    @Lazy
+    private com.feijimiao.xianyuassistant.service.AccountRiskGuardService riskGuardService;
+
+    @Autowired
+    private com.feijimiao.xianyuassistant.service.AccountMtopPacer accountMtopPacer;
 
     private final ObjectMapper objectMapper = new ObjectMapper();
 
@@ -232,8 +241,7 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
             if (mh5tk != null && mh5tk.contains("_")) {
                 token = mh5tk.split("_")[0];
             }
-            log.info("【账号{}】签名使用的_m_h5_tk前缀: {}", accountId,
-                    token.isEmpty() ? "空" : token.substring(0, Math.min(10, token.length())) + "...");
+            log.debug("【账号{}】签名已使用Cookie中的_m_h5_tk字段", accountId);
 
             // 5. 构建data参数
             String deviceId = getDeviceId(accountId, cookies);
@@ -267,15 +275,22 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
             // 8. 构建请求体（application/x-www-form-urlencoded）
             String formData = "data=" + URLEncoder.encode(dataVal, "UTF-8");
 
+            if (!riskGuardService.isOperationAllowed(accountId, "TOKEN_RENEW")) {
+                log.warn("【账号{}】风控或会话冷却中，跳过WebSocket Token请求", accountId);
+                return null;
+            }
+            accountMtopPacer.acquireSlotAndWait(String.valueOf(accountId),
+                    com.feijimiao.xianyuassistant.service.AccountMtopPacer.PacingTier.INTERACTIVE);
+
             // 9. 构建请求头
             Request.Builder requestBuilder = new Request.Builder()
                     .url(fullUrl)
                     .post(RequestBody.create(formData, MediaType.parse("application/x-www-form-urlencoded")))
                     .header("Host", "h5api.m.goofish.com")
-                    .header("sec-ch-ua-platform", "\"Windows\"")
-                    .header("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36")
+                    .header("sec-ch-ua-platform", com.feijimiao.xianyuassistant.config.BrowserFingerprintProvider.secChUaPlatform())
+                    .header("user-agent", com.feijimiao.xianyuassistant.config.BrowserFingerprintProvider.userAgent())
                     .header("accept", "application/json")
-                    .header("sec-ch-ua", "\"Chromium\";v=\"146\", \"Not-A.Brand\";v=\"24\", \"Google Chrome\";v=\"146\"")
+                    .header("sec-ch-ua", com.feijimiao.xianyuassistant.config.BrowserFingerprintProvider.secChUa())
                     .header("sec-ch-ua-mobile", "?0")
                     .header("origin", "https://www.goofish.com")
                     .header("sec-fetch-site", "same-site")
@@ -316,7 +331,7 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
                     log.info("【账号{}】响应中无Set-Cookie", accountId);
                 }
 
-                log.info("【账号{}】3、响应内容: {}", accountId, responseBody);
+                log.info("【账号{}】3、响应已收到，长度={}", accountId, responseBody.length());
                 log.info("【账号{}】============", accountId);
 
                 if (responseBody == null || responseBody.isEmpty()) {
@@ -333,7 +348,7 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
                 if (retObj instanceof java.util.List) {
                     @SuppressWarnings("unchecked")
                     java.util.List<String> retList = (java.util.List<String>) retObj;
-                    log.info("【账号{}】ret字段内容: {}", accountId, retList);
+                    log.info("【账号{}】ret字段数量: {}", accountId, retList.size());
 
                     boolean success = retList.stream().anyMatch(ret -> ret.contains("SUCCESS::调用成功"));
 
@@ -345,13 +360,13 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
 
                             // 保存 token 到数据库
                             saveTokenToDatabase(accountId, accessToken);
+                            riskGuardService.recordSuccess(accountId, "TOKEN_RENEW");
 
                             // 更新账号状态为正常（1）
                             updateAccountStatusToNormal(accountId);
 
                             log.info("【账号{}】accessToken获取成功并已保存到数据库", accountId);
-                            log.debug("【账号{}】accessToken: {}...", accountId,
-                                    accessToken.substring(0, Math.min(20, accessToken.length())));
+                            log.debug("【账号{}】accessToken已保存，长度={}", accountId, accessToken.length());
 
                             operationLogService.log(accountId,
                                 com.feijimiao.xianyuassistant.constants.OperationConstants.Type.REFRESH,
@@ -373,7 +388,7 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
                     if (needCaptcha) {
                         @SuppressWarnings("unchecked")
                         Map<String, Object> dataMap = (Map<String, Object>) responseMap.get("data");
-                        log.info("【账号{}】data字段内容: {}", accountId, dataMap);
+                        log.info("【账号{}】滑块验证数据字段: {}", accountId, dataMap == null ? "空" : dataMap.keySet());
 
                         if (dataMap != null && dataMap.containsKey("url")) {
                             String captchaUrl = (String) dataMap.get("url");
@@ -383,7 +398,9 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
 
                             updateAccountStatusToCaptchaRequired(accountId);
 
-                            log.warn("【账号{}】检测到滑块验证，URL: {}", accountId, captchaUrl);
+                            riskGuardService.recordFailure(accountId, "TOKEN_RENEW", "FAIL_SYS_USER_VALIDATE",
+                                    "Token请求需要滑块验证", captchaUrl);
+                            log.warn("【账号{}】检测到滑块验证，验证链接已保存", accountId);
                             log.warn("【账号{}】需要人工完成滑块验证，请访问: http://localhost:8080/websocket-manual-captcha.html", accountId);
                             log.warn("【账号{}】账号状态已更新为-2（需要验证）", accountId);
 
@@ -396,7 +413,9 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
                     // 检查是否触发风控（RGV587_ERROR）
                     boolean needRiskControl = retList.stream().anyMatch(ret -> ret.contains("RGV587_ERROR") || ret.contains("被挤爆啦"));
                     if (needRiskControl) {
-                        log.error("【账号{}】❌ 触发风控: {}", accountId, retList);
+                        riskGuardService.recordFailure(accountId, "TOKEN_RENEW", "RGV587_ERROR",
+                                String.join(";", retList), null);
+                        log.error("【账号{}】❌ 触发风控", accountId);
                         log.error("【账号{}】系统目前无法自动解决，请进入闲鱼网页版-点击消息-过滑块-复制最新的Cookie", accountId);
                         updateCookieStatus(accountId, 3);
                         throw new com.feijimiao.xianyuassistant.exception.CookieExpiredException(
@@ -404,7 +423,7 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
                     }
                 }
 
-                log.error("【账号{}】获取accessToken失败：{}", accountId, responseBody);
+                log.error("【账号{}】获取accessToken失败，响应长度={}", accountId, responseBody.length());
 
                 // Token获取失败，进入失败处理流程
                 return handleTokenFailure(accountId, retryCount, responseBody, "Token API调用失败");
@@ -465,7 +484,8 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
             response.contains("FAIL_SYS_RGV587_ERROR"));
 
         if (isRiskControl) {
-            log.error("【账号{}】❌ 触发风控: {}", accountId, response);
+            riskGuardService.recordFailure(accountId, "TOKEN_RENEW", "RGV587_ERROR", response, null);
+            log.error("【账号{}】❌ 触发风控", accountId);
             log.error("【账号{}】系统目前无法自动解决，请进入闲鱼网页版-点击消息-过滑块-复制最新的Cookie", accountId);
             
             // 标记为失效（风控）
@@ -480,15 +500,6 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
                 com.feijimiao.xianyuassistant.constants.OperationConstants.TargetType.TOKEN,
                 String.valueOf(accountId),
                 null, null, "触发风控", null);
-
-            // 发送邮件通知
-            try {
-                XianyuAccount account = xianyuAccountMapper.selectById(accountId);
-                String accountNote = account != null ? account.getAccountNote() : null;
-                emailNotifyService.sendCaptchaRequiredEmail(accountId, accountNote, "Token获取时触发风控验证");
-            } catch (Exception e) {
-                log.error("【账号{}】发送风控验证邮件通知失败", accountId, e);
-            }
 
             throw new com.feijimiao.xianyuassistant.exception.CaptchaRequiredException(
                 "触发风控，请进入闲鱼网页版过滑块后更新Cookie");
@@ -550,6 +561,7 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
     private String refreshTokenViaHasLogin(Long accountId, int hasLoginRetryCount) {
         if (hasLoginRetryCount >= MAX_COOKIE_RETRY_COUNT) {
             log.error("【账号{}】hasLogin刷新重试次数已达上限，Cookie已彻底过期，无法自动续期", accountId);
+            riskGuardService.recordSessionExpired(accountId, "TOKEN_RENEW", "hasLogin刷新重试次数已达上限");
             // 确认无法自动续期后，才标记为过期并触发邮件通知
             updateCookieStatus(accountId, 2, true);
 
@@ -589,11 +601,7 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
                 if (newCookieStr != null && !newCookieStr.isEmpty()) {
                     Map<String, String> newCookies = XianyuSignUtils.parseCookies(newCookieStr);
                     String newMh5tk = newCookies.get("_m_h5_tk");
-                    log.info("【账号{}】hasLogin后从数据库获取到最新Cookie，长度: {}，_m_h5_tk前缀: {}",
-                            accountId, newCookieStr.length(),
-                            newMh5tk != null && newMh5tk.contains("_")
-                                    ? newMh5tk.split("_")[0].substring(0, Math.min(10, newMh5tk.split("_")[0].length())) + "..."
-                                    : "空");
+                    log.info("【账号{}】hasLogin后已重新读取Cookie，长度: {}", accountId, newCookieStr.length());
                     // 重置retryCount为0，重新开始获取token流程
                     return getAccessTokenWithRetry(accountId, 0);
                 } else {
@@ -630,18 +638,7 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
      */
     private String updateCookiesFromResponse(Long accountId, String currentCookieStr, List<String> setCookieHeaders) {
         try {
-            // 打印所有Set-Cookie内容（调试用，确认Set-Cookie中是否包含_m_h5_tk）
-            for (int i = 0; i < setCookieHeaders.size(); i++) {
-                String setCookie = setCookieHeaders.get(i);
-                // 只打印name=value部分，不打印Path等属性
-                if (setCookie.contains("_m_h5_tk")) {
-                    log.info("【账号{}】Set-Cookie中包含_m_h5_tk: {}", accountId,
-                            setCookie.length() > 80 ? setCookie.substring(0, 80) + "..." : setCookie);
-                } else {
-                    log.debug("【账号{}】Set-Cookie[{}]: {}", accountId, i,
-                            setCookie.length() > 80 ? setCookie.substring(0, 80) + "..." : setCookie);
-                }
-            }
+            log.debug("【账号{}】处理Set-Cookie响应，数量={}", accountId, setCookieHeaders.size());
 
             String newCookieStr = mergeCookies(currentCookieStr, setCookieHeaders);
 
@@ -657,9 +654,7 @@ public class WebSocketTokenServiceImpl implements WebSocketTokenService {
 
             boolean mh5tkUpdated = (newMh5tk != null && !newMh5tk.equals(oldMh5tk));
             if (mh5tkUpdated) {
-                log.info("【账号{}】✅ _m_h5_tk已从响应中更新: {} -> {}", accountId,
-                        oldMh5tk != null ? oldMh5tk.substring(0, Math.min(20, oldMh5tk.length())) + "..." : "null",
-                        newMh5tk.substring(0, Math.min(20, newMh5tk.length())) + "...");
+                log.info("【账号{}】✅ _m_h5_tk已从响应中更新", accountId);
             } else {
                 log.info("【账号{}】_m_h5_tk未变化（可能Set-Cookie中没有新的_m_h5_tk）", accountId);
             }

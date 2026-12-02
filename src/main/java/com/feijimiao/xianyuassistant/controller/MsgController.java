@@ -49,7 +49,8 @@ public class MsgController {
     @PostMapping("/context")
     public ResultObject<?> getContextMessages(@RequestBody MsgContextReqDTO reqDTO) {
         try {
-            log.info("查询上下文消息请求: sid={}, limit={}", reqDTO.getSid(), reqDTO.getLimit());
+            log.info("查询上下文消息请求: xianyuAccountId={}, sid={}, limit={}",
+                    reqDTO.getXianyuAccountId(), reqDTO.getSid(), reqDTO.getLimit());
             return chatMessageService.getContextMessages(reqDTO);
         } catch (Exception e) {
             log.error("查询上下文消息失败", e);

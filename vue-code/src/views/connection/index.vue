@@ -11,23 +11,16 @@ const router = useRouter()
 
 const {
   loading,
+  bulkLoading,
   accounts,
   selectedAccountId,
-  connectionStatus,
-  statusLoading,
   allConnectionStatuses,
-  loadAccounts,
+  startupStatus,
+  loadAllConnectionStatuses,
   selectAccount,
+  handleStartAllConnections,
+  handleStopAllConnections,
   handleRefresh,
-  getAccountName,
-  getAccountAvatar,
-  getCookieStatusText,
-  getCookieStatusType,
-  getTokenStatusText,
-  getTokenStatusType,
-  formatTimestamp,
-  addLog,
-  loadConnectionStatus
 } = useConnectionManager()
 
 // Responsive
@@ -40,19 +33,29 @@ const checkScreenSize = () => {
 const connectionMap = computed(() => {
   const map = new Map<number, {
     connected?: boolean
-    status?: string
-    cookieStatus?: number
+    cookieStatus?: number | null
     tokenExpireTime?: number
+    riskLevel?: string
+    riskReason?: string | null
   }>()
   for (const [accountId, status] of allConnectionStatuses.value) {
     map.set(accountId, {
       connected: status.connected,
-      status: status.status,
       cookieStatus: status.cookieStatus,
-      tokenExpireTime: status.tokenExpireTime
+      tokenExpireTime: status.tokenExpireTime,
+      riskLevel: status.riskLevel,
+      riskReason: status.riskReason
     })
   }
   return map
+})
+
+const connectedCount = computed(() => [...allConnectionStatuses.value.values()]
+  .filter(status => status.connected).length)
+const startupProgress = computed(() => {
+  const total = startupStatus.value?.total || 0
+  if (!total) return 0
+  return Math.min(100, Math.round(((startupStatus.value?.processed || 0) / total) * 100))
 })
 
 const selectedAccountName = computed(() => {
@@ -69,6 +72,10 @@ const handleSelectAccount = (account: any) => {
   } else {
     selectAccount(id)
   }
+}
+
+const handleStatusChanged = () => {
+  void loadAllConnectionStatuses()
 }
 
 onMounted(() => {
@@ -96,7 +103,29 @@ onUnmounted(() => {
         <span class="connection__list-title">
           账号列表
           <span v-if="accounts.length" class="connection__count">{{ accounts.length }}</span>
+          <span class="connection__online-count">在线 {{ connectedCount }}/{{ accounts.length }}</span>
         </span>
+        <div class="connection__bulk-actions">
+          <button class="btn btn--primary" :disabled="bulkLoading || startupStatus?.status === 'starting'" @click="handleStartAllConnections">
+            一键全部启动（错峰）
+          </button>
+          <button class="btn btn--secondary" :disabled="bulkLoading || accounts.length === 0" @click="handleStopAllConnections">
+            全部断开
+          </button>
+          <button class="btn btn--ghost" :disabled="bulkLoading" @click="handleRefresh">
+            刷新状态
+          </button>
+        </div>
+      </div>
+
+      <div v-if="startupStatus?.status === 'starting'" class="connection__startup-progress" role="status" aria-live="polite">
+        <div class="connection__startup-copy">
+          <span>{{ startupStatus.message || '正在错峰启动账号' }}</span>
+          <span>{{ startupStatus.processed }}/{{ startupStatus.total }}</span>
+        </div>
+        <div class="connection__startup-track">
+          <div class="connection__startup-value" :style="{ width: `${startupProgress}%` }"></div>
+        </div>
       </div>
 
       <!-- Desktop: Split layout -->
@@ -114,6 +143,8 @@ onUnmounted(() => {
           <ConnectionDetail
             :account-id="selectedAccountId"
             :account-name="selectedAccountName"
+            :batch-status="selectedAccountId ? allConnectionStatuses.get(selectedAccountId) || null : null"
+            @status-changed="handleStatusChanged"
           />
         </div>
       </div>
@@ -135,6 +166,70 @@ onUnmounted(() => {
 <style scoped src="./connection.css"></style>
 
 <style scoped>
+ .connection__toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+ }
+
+.connection__online-count {
+  margin-left: 8px;
+  color: rgba(28, 28, 30, .55);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.connection__bulk-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.connection__bulk-actions .btn {
+  height: 32px;
+  padding: 0 12px;
+  font-size: 12px;
+}
+
+.connection__bulk-actions .btn:disabled {
+  opacity: .5;
+  cursor: not-allowed;
+}
+
+.connection__startup-progress {
+  margin: 0 16px 12px;
+  padding: 10px 12px;
+  border: 1px solid rgba(10, 132, 255, .18);
+  border-radius: 12px;
+  background: rgba(10, 132, 255, .06);
+}
+
+.connection__startup-copy {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+  color: #1c1c1e;
+  font-size: 12px;
+}
+
+.connection__startup-track {
+  height: 6px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: rgba(10, 132, 255, .14);
+}
+
+.connection__startup-value {
+  height: 100%;
+  border-radius: inherit;
+  background: #0a84ff;
+  transition: width .25s ease;
+}
+
 /* Split layout for desktop */
 .connection__split {
   flex: 1;
@@ -189,6 +284,15 @@ onUnmounted(() => {
 }
 
 @media screen and (max-width: 768px) {
+  .connection__bulk-actions {
+    width: 100%;
+  }
+
+  .connection__bulk-actions .btn {
+    flex: 1;
+    padding: 0 8px;
+  }
+
   .connection__split {
     flex-direction: column;
   }

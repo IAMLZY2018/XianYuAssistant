@@ -1,14 +1,14 @@
 import { ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { getAccountList } from '@/api/account'
+import { storeToRefs } from 'pinia'
 import { getGoodsList, updateAutoReplyStatus, getAutoReplyConfig, updateAutoReplyConfig, getAutoReplyRecords } from '@/api/goods'
 import { chatWithAI, chatTestWithAI, putNewDataToRAG, queryRAGData, deleteRAGData, saveFixedMaterial, getFixedMaterial, syncDetailToFixedMaterial } from '@/api/ai'
 import type { RAGDataItem } from '@/api/ai'
 import type { AutoReplyRecord } from '@/api/goods'
 import { showSuccess, showError, showInfo } from '@/utils'
 import { toast } from '@/utils/toast'
-import type { Account } from '@/types'
 import type { GoodsItemWithConfig } from '@/api/goods'
+import { useAccountStore } from '@/stores/account'
 import { getKeywordReplyRules, addKeywordRule, deleteKeywordRule, updateKeyword, addKeywordContent, deleteKeywordContent, updateKeywordContent, updateKeywordRuleMatchMode, ensureFallbackRule } from '@/api/keywordReply'
 import type { KeywordReplyRule, KeywordReplyContent } from '@/api/keywordReply'
 
@@ -24,6 +24,8 @@ export interface ChatMessage {
 export function useAutoReply() {
   const route = useRoute()
   const router = useRouter()
+  const accountStore = useAccountStore()
+  const { accounts, currentAccountId } = storeToRefs(accountStore)
 
   const showAiConfigTip = () => {
     toast.warning('请完成AI配置再上传资料，点击前往系统设置')
@@ -31,8 +33,11 @@ export function useAutoReply() {
   ;(window as any).__gotoSettings = () => router.push('/settings')
 
   const saving = ref(false)
-  const accounts = ref<Account[]>([])
-  const selectedAccountId = ref<number | null>(null)
+  const selectedAccountId = computed({
+    get: () => currentAccountId.value,
+    set: (id: number | null) => accountStore.setCurrentAccountId(id)
+  })
+  let requestSeq = 0
   const goodsList = ref<GoodsItemWithConfig[]>([])
   const selectedGoods = ref<GoodsItemWithConfig | null>(null)
 
@@ -139,25 +144,16 @@ export function useAutoReply() {
   // Load accounts
   const loadAccounts = async () => {
     try {
-      const response = await getAccountList()
-      if (response.code === 0 || response.code === 200) {
-        accounts.value = response.data?.accounts || []
-
-        const accountIdFromQuery = route.query.accountId
-        if (accountIdFromQuery) {
-          const accountId = parseInt(accountIdFromQuery as string)
-          if (accounts.value.some(acc => acc.id === accountId)) {
-            selectedAccountId.value = accountId
-            await loadGoods()
-            return
-          }
-        }
-
-        if (accounts.value.length > 0 && !selectedAccountId.value) {
-          selectedAccountId.value = accounts.value[0]?.id || null
-          loadGoods()
-        }
+      await accountStore.fetchAccounts()
+      const queryValue = Array.isArray(route.query.accountId) ? route.query.accountId[0] : route.query.accountId
+      const queryId = queryValue ? Number(queryValue) : null
+      if (queryId && accounts.value.some(account => Number(account.id) === queryId)) {
+        accountStore.setCurrentAccountId(queryId)
+      } else {
+        accountStore.ensureValidSelection()
       }
+      if (selectedAccountId.value) await loadGoods()
+      else clearAccountData()
     } catch (error: any) {
       console.error('加载账号列表失败:', error)
     }
@@ -166,20 +162,24 @@ export function useAutoReply() {
   // Load goods list
   const loadGoods = async () => {
     if (!selectedAccountId.value) {
-      showInfo('请先选择账号')
+      requestSeq++
+      clearAccountData()
       return
     }
 
+    const accountId = selectedAccountId.value
+    const currentRequestSeq = requestSeq
     goodsLoading.value = true
     try {
       const params = {
-        xianyuAccountId: selectedAccountId.value,
+        xianyuAccountId: accountId,
         onlyOnSale: onlyOnSale.value,
         pageNum: goodsCurrentPage.value,
         pageSize: 20
       }
 
       const response = await getGoodsList(params)
+      if (currentRequestSeq !== requestSeq || accountId !== selectedAccountId.value) return
       if (response.code === 0 || response.code === 200) {
         if (goodsCurrentPage.value === 1) {
           goodsList.value = response.data?.itemsWithConfig || []
@@ -207,9 +207,12 @@ export function useAutoReply() {
       }
     } catch (error: any) {
       console.error('加载商品列表失败:', error)
-      goodsList.value = []
+      if (currentRequestSeq === requestSeq && accountId === selectedAccountId.value) {
+        goodsList.value = []
+        goodsTotal.value = 0
+      }
     } finally {
-      goodsLoading.value = false
+      if (currentRequestSeq === requestSeq) goodsLoading.value = false
     }
   }
 
@@ -239,11 +242,44 @@ export function useAutoReply() {
 
   // Account change
   const handleAccountChange = () => {
+    requestSeq++
     selectedGoods.value = null
     goodsCurrentPage.value = 1
     chatMessages.value = []
     dataContent.value = ''
+    fixedMaterial.value = ''
+    dataList.value = []
+    keywordRules.value = []
+    fallbackRule.value = null
+    fallbackText.value = ''
+    fallbackImageUrls.value = []
+    recordsList.value = []
+    recordsTotal.value = 0
+    chatMessages.value = []
+    if (!selectedAccountId.value) {
+      clearAccountData()
+      return
+    }
     loadGoods()
+  }
+
+  const clearAccountData = () => {
+    requestSeq++
+    goodsList.value = []
+    goodsTotal.value = 0
+    goodsLoading.value = false
+    selectedGoods.value = null
+    chatMessages.value = []
+    chatInput.value = ''
+    dataContent.value = ''
+    dataList.value = []
+    fixedMaterial.value = ''
+    keywordRules.value = []
+    fallbackRule.value = null
+    fallbackText.value = ''
+    fallbackImageUrls.value = []
+    recordsList.value = []
+    recordsTotal.value = 0
   }
 
   // Select goods
@@ -269,13 +305,18 @@ export function useAutoReply() {
   // Load fixed material
   const loadFixedMaterial = async () => {
     if (!selectedGoods.value || !selectedAccountId.value) return
+    const accountId = selectedAccountId.value
+    const goodsId = selectedGoods.value.item.xyGoodId
+    const requestSeqAtStart = requestSeq
 
     try {
       const response = await getFixedMaterial({
-        accountId: selectedAccountId.value,
-        goodsId: selectedGoods.value.item.xyGoodId
+        accountId,
+        goodsId
       })
       const data = await response.json()
+      if (requestSeqAtStart !== requestSeq || accountId !== selectedAccountId.value
+          || selectedGoods.value?.item.xyGoodId !== goodsId) return
       if (data.code === 0 || data.code === 200) {
         fixedMaterial.value = data.data?.fixedMaterial || ''
         fixedMaterialExpanded.value = !fixedMaterial.value
@@ -371,11 +412,16 @@ export function useAutoReply() {
 
   const loadKeywordRules = async () => {
     if (!selectedGoods.value || !selectedAccountId.value) return
+    const accountId = selectedAccountId.value
+    const goodsId = selectedGoods.value.item.xyGoodId
+    const requestSeqAtStart = requestSeq
     try {
       const res = await getKeywordReplyRules({
-        xianyuAccountId: selectedAccountId.value,
-        xyGoodsId: selectedGoods.value.item.xyGoodId
+        xianyuAccountId: accountId,
+        xyGoodsId: goodsId
       })
+      if (requestSeqAtStart !== requestSeq || accountId !== selectedAccountId.value
+          || selectedGoods.value?.item.xyGoodId !== goodsId) return
       const allRules: KeywordReplyRule[] = (res as any)?.data || res || []
       keywordRules.value = allRules.filter(r => !r.isFallback || r.isFallback === 0)
       const fb = allRules.find(r => r.isFallback === 1)
@@ -391,6 +437,8 @@ export function useAutoReply() {
         fallbackExpanded.value = true
       }
     } catch (e) {
+      if (requestSeqAtStart !== requestSeq || accountId !== selectedAccountId.value
+          || selectedGoods.value?.item.xyGoodId !== goodsId) return
       keywordRules.value = []
       fallbackRule.value = null
       fallbackText.value = ''
@@ -745,19 +793,27 @@ export function useAutoReply() {
   const loadConfig = async () => {
     if (!selectedGoods.value || !selectedAccountId.value) return
 
+    const accountId = selectedAccountId.value
+    const goodsId = selectedGoods.value.item.xyGoodId
+    const requestSeqAtStart = requestSeq
     configLoading.value = true
     try {
       const response = await getAutoReplyConfig({
-        xianyuAccountId: selectedAccountId.value,
-        xyGoodsId: selectedGoods.value.item.xyGoodId
+        xianyuAccountId: accountId,
+        xyGoodsId: goodsId
       })
+      if (requestSeqAtStart !== requestSeq || accountId !== selectedAccountId.value
+          || selectedGoods.value?.item.xyGoodId !== goodsId) return
       if (response.code === 0 || response.code === 200) {
         delaySeconds.value = response.data?.ragDelaySeconds ?? 15
       }
     } catch (error: any) {
-      console.error('加载自动回复配置失败:', error)
+      if (requestSeqAtStart === requestSeq && accountId === selectedAccountId.value
+          && selectedGoods.value?.item.xyGoodId === goodsId) {
+        console.error('加载自动回复配置失败:', error)
+      }
     } finally {
-      configLoading.value = false
+      if (requestSeqAtStart === requestSeq) configLoading.value = false
     }
   }
 
@@ -1177,23 +1233,31 @@ export function useAutoReply() {
   const loadRecords = async () => {
     if (!selectedGoods.value || !selectedAccountId.value) return
 
+    const accountId = selectedAccountId.value
+    const goodsId = selectedGoods.value.item.xyGoodId
+    const requestSeqAtStart = requestSeq
     recordsLoading.value = true
     try {
       const response = await getAutoReplyRecords({
-        xianyuAccountId: selectedAccountId.value,
-        xyGoodsId: selectedGoods.value.item.xyGoodId,
+        xianyuAccountId: accountId,
+        xyGoodsId: goodsId,
         pageNum: recordsPage.value,
         pageSize: recordsPageSize.value
       })
+      if (requestSeqAtStart !== requestSeq || accountId !== selectedAccountId.value
+          || selectedGoods.value?.item.xyGoodId !== goodsId) return
       if (response.code === 0 || response.code === 200) {
         recordsList.value = response.data?.list || []
         recordsTotal.value = response.data?.totalCount || 0
       }
     } catch (error: any) {
-      console.error('加载自动回复记录失败:', error)
-      recordsList.value = []
+      if (requestSeqAtStart === requestSeq && accountId === selectedAccountId.value
+          && selectedGoods.value?.item.xyGoodId === goodsId) {
+        console.error('加载自动回复记录失败:', error)
+        recordsList.value = []
+      }
     } finally {
-      recordsLoading.value = false
+      if (requestSeqAtStart === requestSeq) recordsLoading.value = false
     }
   }
 

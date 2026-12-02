@@ -1,11 +1,14 @@
 import { ref, reactive } from 'vue'
-import { getAccountList, deleteAccount as deleteAccountApi } from '@/api/account'
+import { storeToRefs } from 'pinia'
+import { deleteAccount as deleteAccountApi } from '@/api/account'
 import { showSuccess, showError } from '@/utils'
 import type { Account } from '@/types'
+import { useAccountStore } from '@/stores/account'
 
 export function useAccountManager() {
   const loading = ref(false)
-  const accounts = ref<Account[]>([])
+  const accountStore = useAccountStore()
+  const { accounts } = storeToRefs(accountStore)
   
   const dialogs = reactive({
     add: false,
@@ -21,19 +24,14 @@ export function useAccountManager() {
   const loadAccounts = async () => {
     loading.value = true;
     try {
-      const response = await getAccountList();
-      if (response.code === 0 || response.code === 200) {
-        // 后端返回格式: { code: 200, data: { accounts: [...] } }
-        accounts.value = response.data?.accounts || [];
-      } else {
-        throw new Error(response.msg || '获取账号列表失败');
-      }
+      await accountStore.fetchAccounts(true)
+      accountStore.ensureValidSelection()
     } catch (error: any) {
       // 只有在错误消息未显示过时才弹出提示（避免重复显示）
       if (!error.messageShown) {
         showError('加载账号列表失败: ' + error.message);
       }
-      accounts.value = [];
+      accountStore.ensureValidSelection()
     } finally {
       loading.value = false;
     }

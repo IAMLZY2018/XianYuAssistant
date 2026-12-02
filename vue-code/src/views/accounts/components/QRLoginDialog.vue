@@ -1,7 +1,6 @@
 <script setup lang="ts">
-import { ref, watch, computed } from 'vue'
-import { generateQRCode, getQRCodeStatus, getQRCodeCookies } from '@/api/qrlogin'
-import { addAccount } from '@/api/account'
+import { ref, watch } from 'vue'
+import { generateQRCode, getQRCodeStatus } from '@/api/qrlogin'
 import { showSuccess, showError } from '@/utils'
 import type { QRLoginSession } from '@/types'
 
@@ -50,7 +49,7 @@ const generateQR = async () => {
       throw new Error(response.msg || '生成二维码失败')
     }
   } catch (error: any) {
-    console.error('生成二维码失败:', error)
+    console.error('生成二维码失败:', error?.message || '请求失败')
   }
 }
 
@@ -72,8 +71,11 @@ const startPolling = () => {
             statusText.value = '已扫码，等待确认...'
             break
           case 'confirmed':
-            statusText.value = '登录成功！正在获取信息...'
-            await handleLoginSuccess()
+            stopPolling()
+            statusText.value = '登录成功！账号已保存。'
+            showSuccess('账号添加成功')
+            emit('success')
+            handleClose()
             break
           case 'expired':
             statusText.value = '二维码已过期'
@@ -81,8 +83,8 @@ const startPolling = () => {
             break
         }
       }
-    } catch (error) {
-      console.error('检查登录状态失败:', error)
+    } catch (error: any) {
+      console.error('检查登录状态失败:', error?.message || '请求失败')
     }
   }, 2000)
 }
@@ -91,52 +93,6 @@ const stopPolling = () => {
   if (pollTimer) {
     clearInterval(pollTimer)
     pollTimer = null
-  }
-}
-
-const handleLoginSuccess = async () => {
-  try {
-    // 1. 获取Cookie
-    const cookieRes = await getQRCodeCookies(sessionId.value)
-    if (cookieRes.code !== 0 && cookieRes.code !== 200) {
-      showError(cookieRes.msg || '获取Cookie失败')
-      handleClose()
-      return
-    }
-
-    // 2. 直接使用返回的Cookie字符串和UNB
-    const cookieText = cookieRes.data?.cookies || ''
-    const unb = cookieRes.data?.unb || ''
-
-    if (!cookieText) {
-      showError('Cookie为空，请重试')
-      handleClose()
-      return
-    }
-
-    // 3. 添加账号
-    const accountNote = `账号_${unb || Date.now()}`
-    const addRes = await addAccount({
-      accountNote,
-      unb,
-      cookie: cookieText
-    } as any)
-
-    // 4. 处理结果
-    if (addRes.code === 0 || addRes.code === 200) {
-      showSuccess('账号添加成功')
-      emit('success')
-    } else {
-      showError(addRes.msg || '添加账号失败')
-    }
-
-    // 5. 关闭弹窗（无论成功失败都关闭）
-    handleClose()
-
-  } catch (error: any) {
-    console.error('处理登录失败:', error)
-    showError(error.message || '处理登录失败')
-    handleClose()
   }
 }
 

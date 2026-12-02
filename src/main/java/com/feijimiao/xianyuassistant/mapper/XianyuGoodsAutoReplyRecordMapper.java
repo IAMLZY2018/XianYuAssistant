@@ -61,12 +61,15 @@ public interface XianyuGoodsAutoReplyRecordMapper {
     @Select("SELECT COUNT(*) FROM xianyu_goods_auto_reply_record WHERE xianyu_account_id = #{accountId} AND xy_goods_id = #{xyGoodsId}")
     int countByAccountIdAndGoodsId(@Param("accountId") Long accountId, @Param("xyGoodsId") String xyGoodsId);
 
-    @Select("SELECT COUNT(*) FROM xianyu_goods_auto_reply_record WHERE date(create_time) = date('now', '-1 day', 'localtime')")
-    int countYesterdayAiReplies();
+    @Select("<script>SELECT COUNT(*) FROM xianyu_goods_auto_reply_record WHERE date(create_time) = date('now', '-1 day', 'localtime')" +
+            "<if test='accountId != null'> AND xianyu_account_id = #{accountId}</if></script>")
+    int countYesterdayAiReplies(@Param("accountId") Long accountId);
 
-    @Select("SELECT COUNT(*) FROM xianyu_goods_auto_reply_record")
-    int countAllReplies();
+    @Select("<script>SELECT COUNT(*) FROM xianyu_goods_auto_reply_record" +
+            "<where><if test='accountId != null'>xianyu_account_id = #{accountId}</if></where></script>")
+    int countAllReplies(@Param("accountId") Long accountId);
 
-    @Select("SELECT COUNT(*) FROM xianyu_goods_auto_reply_record WHERE date(create_time) = #{date}")
-    int countAiRepliesByDate(@Param("date") String date);
+    @Select("<script>SELECT COUNT(*) FROM xianyu_goods_auto_reply_record WHERE date(create_time) = #{date}" +
+            "<if test='accountId != null'> AND xianyu_account_id = #{accountId}</if></script>")
+    int countAiRepliesByDate(@Param("date") String date, @Param("accountId") Long accountId);
 }

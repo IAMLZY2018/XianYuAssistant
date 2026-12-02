@@ -119,6 +119,9 @@ public interface AccountService {
      * @return 是否更新成功
      */
     boolean updateAccountCookie(Long accountId, String unb, String cookieText);
+
+    /** 更新账号重启后的自动连接开关，仅允许 0 或 1。 */
+    boolean updateAccountAutoConnect(Long accountId, Integer autoConnect);
     
     /**
      * 获取或生成设备ID

@@ -18,12 +18,13 @@ import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.Response;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Lazy;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 
 /**
@@ -76,6 +77,13 @@ public class TokenRefreshServiceImpl implements TokenRefreshService {
     @Autowired(required = false)
     private com.feijimiao.xianyuassistant.service.EmailNotifyService emailNotifyService;
 
+    @Autowired
+    @Lazy
+    private com.feijimiao.xianyuassistant.service.AccountRiskGuardService riskGuardService;
+
+    @Autowired
+    private com.feijimiao.xianyuassistant.service.AccountMtopPacer accountMtopPacer;
+
     private volatile long nextCookieKeepAliveTime = 0;
 
     @PostConstruct
@@ -126,11 +134,17 @@ public class TokenRefreshServiceImpl implements TokenRefreshService {
      */
     private boolean refreshMh5tkTokenWithRetry(Long accountId, int retryCount, boolean hasLoginAttempted) {
         try {
+            if (!riskGuardService.isOperationAllowed(accountId, "TOKEN_RENEW")) {
+                log.warn("【账号{}】风控或会话冷却中，跳过_m_h5_tk刷新", accountId);
+                return false;
+            }
             log.info("【账号{}】开始刷新_m_h5_tk token... (重试次数: {})", accountId, retryCount);
 
             XianyuCookie cookie = cookieMapper.selectOne(
                     new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<XianyuCookie>()
                             .eq(XianyuCookie::getXianyuAccountId, accountId)
+                            .orderByDesc(XianyuCookie::getCreatedTime)
+                            .last("LIMIT 1")
             );
             if (cookie == null || cookie.getCookieText() == null) {
                 log.warn("【账号{}】未找到Cookie，无法刷新token", accountId);
@@ -140,9 +154,12 @@ public class TokenRefreshServiceImpl implements TokenRefreshService {
             String oldCookieStr = cookie.getCookieText();
             SessionCookieJar cookieJar = new SessionCookieJar(oldCookieStr);
 
+            accountMtopPacer.acquireSlotAndWait(String.valueOf(accountId),
+                    com.feijimiao.xianyuassistant.service.AccountMtopPacer.PacingTier.BACKGROUND);
+
             Request request = new Request.Builder()
                     .url(API_H5_TK)
-                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+                    .header("User-Agent", com.feijimiao.xianyuassistant.config.BrowserFingerprintProvider.userAgent())
                     .header("Referer", "https://market.m.goofish.com/")
                     .get()
                     .build();
@@ -163,9 +180,9 @@ public class TokenRefreshServiceImpl implements TokenRefreshService {
                         cookie.setCookieText(newCookieStr);
                         cookie.setMH5Tk(newMh5tk);
                         cookieMapper.updateById(cookie);
+                        riskGuardService.recordSuccess(accountId, "TOKEN_RENEW");
 
-                        log.info("【账号{}】✅ _m_h5_tk token刷新成功: {}",
-                                accountId, newMh5tk.substring(0, Math.min(20, newMh5tk.length())));
+                        log.info("【账号{}】✅ _m_h5_tk token刷新成功，长度={}", accountId, newMh5tk.length());
 
                         operationLogService.log(accountId,
                             com.feijimiao.xianyuassistant.constants.OperationConstants.Type.REFRESH,
@@ -178,6 +195,7 @@ public class TokenRefreshServiceImpl implements TokenRefreshService {
 
                         return true;
                     } else {
+                        riskGuardService.recordSuccess(accountId, "TOKEN_RENEW");
                         log.info("【账号{}】_m_h5_tk未变化，Token仍然有效", accountId);
                         return true;
                     }
@@ -189,6 +207,8 @@ public class TokenRefreshServiceImpl implements TokenRefreshService {
 
         } catch (Exception e) {
             log.error("【账号{}】刷新_m_h5_tk token失败", accountId, e);
+            riskGuardService.recordFailure(accountId, "TOKEN_RENEW", "TOKEN_REFRESH_FAILURE",
+                    "_m_h5_tk刷新请求异常", null);
             return handleMh5tkRefreshFailure(accountId, retryCount, hasLoginAttempted, "异常: " + e.getMessage());
         }
     }
@@ -260,6 +280,7 @@ public class TokenRefreshServiceImpl implements TokenRefreshService {
     private boolean refreshMh5tkViaHasLogin(Long accountId, int hasLoginRetryCount) {
         if (hasLoginRetryCount >= 2) {
             log.error("【账号{}】hasLogin刷新重试次数已达上限，Cookie已彻底过期", accountId);
+            riskGuardService.recordSessionExpired(accountId, "TOKEN_RENEW", "hasLogin刷新重试次数已达上限");
             
             // 更新Cookie状态为过期
             cookieMapper.update(null,
@@ -352,6 +373,8 @@ public class TokenRefreshServiceImpl implements TokenRefreshService {
             XianyuCookie cookie = cookieMapper.selectOne(
                     new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<XianyuCookie>()
                             .eq(XianyuCookie::getXianyuAccountId, accountId)
+                            .orderByDesc(XianyuCookie::getCreatedTime)
+                            .last("LIMIT 1")
             );
             if (cookie == null) {
                 return false;
@@ -411,9 +434,14 @@ public class TokenRefreshServiceImpl implements TokenRefreshService {
             int tokenRefreshSuccessCount = 0;
             int failCount = 0;
 
-            for (XianyuAccount account : accounts) {
-                if (account.getStatus() == 1) {
-                    try {
+            for (int index = 0; index < accounts.size(); index++) {
+                XianyuAccount account = accounts.get(index);
+                if (Thread.currentThread().isInterrupted()) {
+                    return;
+                }
+                try {
+                    if (Integer.valueOf(1).equals(account.getStatus())
+                            && riskGuardService.isOperationAllowed(account.getId(), "SESSION_RENEWAL")) {
                         // 第1步：通过hasLogin保持Cookie活跃
                         boolean loginOk = cookieRefreshService.checkLoginStatus(account.getId());
                         
@@ -456,14 +484,19 @@ public class TokenRefreshServiceImpl implements TokenRefreshService {
                                 triggerCookieExpireNotify(account.getId());
                             }
                         }
-                    } catch (Exception e) {
-                        failCount++;
-                        log.warn("【账号{}】Cookie保活异常: {}", account.getId(), e.getMessage());
                     }
+                } catch (Throwable e) {
+                    failCount++;
+                    log.warn("【账号{}】Cookie保活异常，继续处理其他账号", account.getId(), e);
+                }
 
-                    // 随机间隔5-15秒，避免频繁请求和被识别为机器人
-                    int randomInterval = 5000 + new java.util.Random().nextInt(10001);
-                    Thread.sleep(randomInterval);
+                if (index < accounts.size() - 1) {
+                    try {
+                        Thread.sleep(ThreadLocalRandom.current().nextLong(5_000L, 15_001L));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
                 }
             }
 
@@ -491,22 +524,37 @@ public class TokenRefreshServiceImpl implements TokenRefreshService {
 
             List<XianyuAccount> accounts = accountMapper.selectList(null);
 
-            for (XianyuAccount account : accounts) {
-                if (account.getStatus() == 1) { // 只刷新正常状态的账号
-                    // 检查是否需要刷新（提前1小时刷新，与Python一致）
-                    if (needsRefresh(account.getId())) {
+            for (int index = 0; index < accounts.size(); index++) {
+                XianyuAccount account = accounts.get(index);
+                if (Thread.currentThread().isInterrupted()) {
+                    return;
+                }
+                try {
+                    if (Integer.valueOf(1).equals(account.getStatus())
+                            && riskGuardService.isOperationAllowed(account.getId(), "TOKEN_RENEW")
+                            && needsRefresh(account.getId())) {
                         log.info("🔄 账号{}的WebSocket token即将过期，开始刷新...", account.getId());
                         boolean success = refreshWebSocketToken(account.getId());
-
                         if (success) {
                             log.info("✅ 账号{}的WebSocket token刷新成功", account.getId());
                         } else {
                             log.warn("⚠️ 账号{}的WebSocket token刷新失败，将在下次检查时重试", account.getId());
                         }
+                    }
+                } catch (com.feijimiao.xianyuassistant.exception.CaptchaRequiredException e) {
+                    log.warn("账号{}刷新 WebSocket Token 需要滑块验证，继续处理其他账号", account.getId());
+                } catch (com.feijimiao.xianyuassistant.exception.CookieExpiredException e) {
+                    log.warn("账号{} Cookie 已过期，跳过本次 Token 刷新", account.getId());
+                } catch (Exception e) {
+                    log.warn("账号{}刷新 WebSocket Token 异常，继续处理其他账号", account.getId(), e);
+                }
 
-                        // 随机间隔3-8秒，避免频繁请求
-                        int randomInterval = 3000 + new java.util.Random().nextInt(5001);
-                        Thread.sleep(randomInterval);
+                if (index < accounts.size() - 1) {
+                    try {
+                        Thread.sleep(ThreadLocalRandom.current().nextLong(3_000L, 8_001L));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
                     }
                 }
             }
@@ -531,7 +579,7 @@ public class TokenRefreshServiceImpl implements TokenRefreshService {
             int failCount = 0;
 
             for (XianyuAccount account : accounts) {
-                if (account.getStatus() == 1) { // 只刷新正常状态的账号
+                if (account.getStatus() == 1 && riskGuardService.isOperationAllowed(account.getId(), "TOKEN_RENEW")) { // 只刷新正常且允许续期的账号
                     boolean success = refreshMh5tkToken(account.getId());
                     if (success) {
                         successCount++;
@@ -552,7 +600,7 @@ public class TokenRefreshServiceImpl implements TokenRefreshService {
         }
     }
 
-    private final Map<Long, Long> lastCookieExpireNotifyTimes = new HashMap<>();
+    private final Map<Long, Long> lastCookieExpireNotifyTimes = new ConcurrentHashMap<>();
     private static final long COOKIE_NOTIFY_INTERVAL_MS = 10 * 60 * 1000L;
 
     private void triggerCookieExpireNotify(Long accountId) {

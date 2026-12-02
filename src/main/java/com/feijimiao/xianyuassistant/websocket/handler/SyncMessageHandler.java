@@ -281,9 +281,9 @@ public class SyncMessageHandler extends AbstractLwpHandler {
             ChatMessageData messageData = new ChatMessageData();
             BeanUtils.copyProperties(message, messageData);
             
-            // 从完整消息中提取订单ID
-            String orderId = extractOrderIdFromMessage(message.getCompleteMsg());
-            messageData.setOrderId(orderId);
+            // 从完整消息中提取订单ID、卡片标题、系统标记与买卖角色
+            populateTradeSignals(messageData, message.getCompleteMsg());
+            String orderId = messageData.getOrderId();
             
             log.info("【账号{}】准备发布ChatMessageReceivedEvent事件，完整消息对象: \n" +
                     "  pnmId={}\n" +
@@ -291,6 +291,9 @@ public class SyncMessageHandler extends AbstractLwpHandler {
                     "  lwp={}\n" +
                     "  contentType={}\n" +
                     "  msgContent={}\n" +
+                    "  cardTitle={}\n" +
+                    "  systemMessage={}\n" +
+                    "  orderRole={}\n" +
                     "  xyGoodsId={}\n" +
                     "  reminderUrl={}\n" +
                     "  senderUserId={}\n" +
@@ -305,6 +308,9 @@ public class SyncMessageHandler extends AbstractLwpHandler {
                     message.getLwp(),
                     message.getContentType(),
                     message.getMsgContent(),
+                    messageData.getCardTitle(),
+                    messageData.getSystemMessage(),
+                    messageData.getOrderRole(),
                     message.getXyGoodsId(),
                     message.getReminderUrl(),
                     message.getSenderUserId(),
@@ -317,11 +323,105 @@ public class SyncMessageHandler extends AbstractLwpHandler {
             ChatMessageReceivedEvent event = new ChatMessageReceivedEvent(this, messageData);
             eventPublisher.publishEvent(event);
             
-            log.info("【账号{}】ChatMessageReceivedEvent事件已发布: pnmId={}, orderId={}", 
-                    message.getXianyuAccountId(), message.getPnmId(), orderId);
+            log.info("【账号{}】ChatMessageReceivedEvent事件已发布: pnmId={}, orderId={}, cardTitle={}",
+                    message.getXianyuAccountId(), message.getPnmId(), orderId, messageData.getCardTitle());
         } catch (Exception e) {
             log.error("【账号{}】发布消息接收事件失败: pnmId={}", 
                     message.getXianyuAccountId(), message.getPnmId(), e);
+        }
+    }
+
+    /**
+     * 从完整解密消息中提取交易信号（订单ID、卡片标题、系统消息标记、买卖角色）
+     */
+    void populateTradeSignals(ChatMessageData messageData, String completeMsg) {
+        String orderId = extractOrderIdFromMessage(completeMsg);
+        messageData.setOrderId(orderId);
+        if (completeMsg == null || completeMsg.isEmpty()) {
+            return;
+        }
+        try {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> data = objectMapper.readValue(completeMsg, Map.class);
+            Object level1Obj = data.get("1");
+            if (!(level1Obj instanceof Map<?, ?> level1)) {
+                return;
+            }
+
+            String direction = extractStringObj(level1.get("7"));
+            boolean hasSystemBizTag = false;
+            String orderRole = null;
+
+            Object level10Obj = level1.get("10");
+            if (level10Obj instanceof Map<?, ?> level10) {
+                String bizTag = extractStringObj(level10.get("bizTag"));
+                if (bizTag != null && !bizTag.isBlank()) {
+                    if (bizTag.contains("SECURITY") || bizTag.contains("taskName") || bizTag.contains("taskId")) {
+                        hasSystemBizTag = true;
+                    }
+                    String roleFromBiz = detectOrderRole(bizTag);
+                    if (roleFromBiz != null) {
+                        orderRole = roleFromBiz;
+                    }
+                }
+                if (messageData.getOrderId() == null) {
+                    String extJson = extractStringObj(level10.get("extJson"));
+                    String orderIdFromExt = extractOrderIdFromExtJson(extJson);
+                    if (orderIdFromExt != null) {
+                        messageData.setOrderId(orderIdFromExt);
+                    }
+                }
+                if (messageData.getOrderId() == null) {
+                    String reminderUrl = extractStringObj(level10.get("reminderUrl"));
+                    String orderIdFromReminder = extractOrderIdFromUrl(reminderUrl);
+                    if (orderIdFromReminder != null) {
+                        messageData.setOrderId(orderIdFromReminder);
+                    }
+                }
+                if (messageData.getSenderUserId() == null || messageData.getSenderUserId().isBlank()) {
+                    String reminderUrl = extractStringObj(level10.get("reminderUrl"));
+                    String peerUserId = extractQueryParam(reminderUrl, "peerUserId");
+                    if (peerUserId != null && !peerUserId.isBlank()) {
+                        messageData.setSenderUserId(peerUserId);
+                    }
+                }
+            }
+
+            Object level6Obj = level1.get("6");
+            if (level6Obj instanceof Map<?, ?> level6) {
+                Object level3Obj = level6.get("3");
+                if (level3Obj instanceof Map<?, ?> level3) {
+                    Object level5Obj = level3.get("5");
+                    if (level5Obj instanceof String jsonStr && !jsonStr.isBlank()) {
+                        try {
+                            @SuppressWarnings("unchecked")
+                            Map<String, Object> contentMap = objectMapper.readValue(jsonStr, Map.class);
+                            String cardTitle = extractCardTitle(contentMap);
+                            if (cardTitle != null && !cardTitle.isBlank()) {
+                                messageData.setCardTitle(cardTitle.trim());
+                            }
+                            String roleFromContent = extractOrderRoleFromCard(contentMap);
+                            if (roleFromContent != null) {
+                                orderRole = roleFromContent;
+                            }
+                        } catch (Exception e) {
+                            log.debug("解析1.6.3.5卡片信号失败: {}", e.getMessage());
+                        }
+                    }
+                }
+            }
+
+            boolean isSystem = "1".equals(direction) || hasSystemBizTag
+                    || Integer.valueOf(26).equals(messageData.getContentType())
+                    || Integer.valueOf(32).equals(messageData.getContentType())
+                    || Integer.valueOf(6).equals(messageData.getContentType());
+            if ("2".equals(direction) && !hasSystemBizTag) {
+                isSystem = false;
+            }
+            messageData.setSystemMessage(isSystem);
+            messageData.setOrderRole(orderRole);
+        } catch (Exception e) {
+            log.debug("提取交易信号失败: {}", e.getMessage());
         }
     }
     
@@ -396,71 +496,169 @@ public class SyncMessageHandler extends AbstractLwpHandler {
      * 新方法：适用于 contentType=26 的消息
      */
     private String extractOrderIdFromDxCard(Map<String, Object> contentMap) {
-        try {
-            Object dxCard = contentMap.get("dxCard");
-            if (dxCard instanceof Map) {
-                Object item = ((Map<?, ?>) dxCard).get("item");
-                if (item instanceof Map) {
-                    Object main = ((Map<?, ?>) item).get("main");
-                    if (main instanceof Map) {
-                        Object exContent = ((Map<?, ?>) main).get("exContent");
-                        if (exContent instanceof Map) {
-                            Object button = ((Map<?, ?>) exContent).get("button");
-                            if (button instanceof Map) {
-                                String targetUrl = (String) ((Map<?, ?>) button).get("targetUrl");
-                                log.info("📋 提取订单ID: targetUrl={}", targetUrl);
-                                
-                                if (targetUrl != null) {
-                                    return extractOrderIdFromUrl(targetUrl);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } catch (Exception e) {
-            log.debug("从dxCard提取订单ID失败: {}", e.getMessage());
-        }
-        return null;
+        return extractOrderIdFromDxCardNode(contentMap.get("dxCard"));
     }
-    
+
     /**
-     * 从 dynamicOperation.changeContent.dxCard.item.main.exContent.button.targetUrl 中提取订单ID
-     * 旧方法：适用于 contentType=32 的消息
+     * 从 dynamicOperation.changeContent.dxCard 中提取订单ID
+     * 适用于 contentType=32 或卡片更新消息
      */
     private String extractOrderIdFromDynamicOperation(Map<String, Object> contentMap) {
         try {
             Object dynamicOp = contentMap.get("dynamicOperation");
-            if (dynamicOp instanceof Map) {
-                Object changeContent = ((Map<?, ?>) dynamicOp).get("changeContent");
-                if (changeContent instanceof Map) {
-                    Object dxCard = ((Map<?, ?>) changeContent).get("dxCard");
-                    if (dxCard instanceof Map) {
-                        Object item = ((Map<?, ?>) dxCard).get("item");
-                        if (item instanceof Map) {
-                            Object main = ((Map<?, ?>) item).get("main");
-                            if (main instanceof Map) {
-                                Object exContent = ((Map<?, ?>) main).get("exContent");
-                                if (exContent instanceof Map) {
-                                    Object button = ((Map<?, ?>) exContent).get("button");
-                                    if (button instanceof Map) {
-                                        String targetUrl = (String) ((Map<?, ?>) button).get("targetUrl");
-                                        log.info("📋 提取订单ID: targetUrl={}", targetUrl);
-                                        
-                                        if (targetUrl != null) {
-                                            return extractOrderIdFromUrl(targetUrl);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+            if (dynamicOp instanceof Map<?, ?> dynamicMap) {
+                Object changeContent = dynamicMap.get("changeContent");
+                if (changeContent instanceof Map<?, ?> changeMap) {
+                    return extractOrderIdFromDxCardNode(changeMap.get("dxCard"));
                 }
             }
         } catch (Exception e) {
             log.debug("从dynamicOperation提取订单ID失败: {}", e.getMessage());
         }
         return null;
+    }
+
+    private String extractOrderIdFromDxCardNode(Object dxCard) {
+        try {
+            if (!(dxCard instanceof Map<?, ?> dxCardMap)) {
+                return null;
+            }
+            Object item = dxCardMap.get("item");
+            if (!(item instanceof Map<?, ?> itemMap)) {
+                return null;
+            }
+            Object main = itemMap.get("main");
+            if (!(main instanceof Map<?, ?> mainMap)) {
+                return null;
+            }
+            Object exContent = mainMap.get("exContent");
+            if (exContent instanceof Map<?, ?> exContentMap) {
+                Object button = exContentMap.get("button");
+                if (button instanceof Map<?, ?> buttonMap) {
+                    String targetUrl = extractStringObj(buttonMap.get("targetUrl"));
+                    if (targetUrl != null) {
+                        String orderId = extractOrderIdFromUrl(targetUrl);
+                        if (orderId != null) {
+                            return orderId;
+                        }
+                    }
+                }
+            }
+            String mainTargetUrl = extractStringObj(mainMap.get("targetUrl"));
+            if (mainTargetUrl != null) {
+                return extractOrderIdFromUrl(mainTargetUrl);
+            }
+        } catch (Exception e) {
+            log.debug("从dxCard节点提取订单ID失败: {}", e.getMessage());
+        }
+        return null;
+    }
+
+    private String extractCardTitle(Map<String, Object> contentMap) {
+        String title = extractTitleFromDxCardNode(contentMap.get("dxCard"));
+        if (title != null && !title.isBlank()) {
+            return title;
+        }
+        Object dynamicOp = contentMap.get("dynamicOperation");
+        if (dynamicOp instanceof Map<?, ?> dynamicMap) {
+            Object changeContent = dynamicMap.get("changeContent");
+            if (changeContent instanceof Map<?, ?> changeMap) {
+                return extractTitleFromDxCardNode(changeMap.get("dxCard"));
+            }
+        }
+        return null;
+    }
+
+    private String extractTitleFromDxCardNode(Object dxCard) {
+        if (!(dxCard instanceof Map<?, ?> dxCardMap)) return null;
+        Object item = dxCardMap.get("item");
+        if (!(item instanceof Map<?, ?> itemMap)) return null;
+        Object main = itemMap.get("main");
+        if (!(main instanceof Map<?, ?> mainMap)) return null;
+        Object exContent = mainMap.get("exContent");
+        if (!(exContent instanceof Map<?, ?> exContentMap)) return null;
+        return extractStringObj(exContentMap.get("title"));
+    }
+
+    private String extractOrderRoleFromCard(Map<String, Object> contentMap) {
+        String role = extractRoleFromDxCardNode(contentMap.get("dxCard"));
+        if (role != null) return role;
+        Object dynamicOp = contentMap.get("dynamicOperation");
+        if (dynamicOp instanceof Map<?, ?> dynamicMap) {
+            Object changeContent = dynamicMap.get("changeContent");
+            if (changeContent instanceof Map<?, ?> changeMap) {
+                return extractRoleFromDxCardNode(changeMap.get("dxCard"));
+            }
+        }
+        return null;
+    }
+
+    private String extractRoleFromDxCardNode(Object dxCard) {
+        if (!(dxCard instanceof Map<?, ?> dxCardMap)) return null;
+        Object item = dxCardMap.get("item");
+        if (!(item instanceof Map<?, ?> itemMap)) return null;
+        Object main = itemMap.get("main");
+        if (!(main instanceof Map<?, ?> mainMap)) return null;
+        String mainTargetUrl = extractStringObj(mainMap.get("targetUrl"));
+        String role = detectOrderRole(mainTargetUrl);
+        if (role != null) return role;
+        Object exContent = mainMap.get("exContent");
+        if (exContent instanceof Map<?, ?> exContentMap) {
+            Object button = exContentMap.get("button");
+            if (button instanceof Map<?, ?> buttonMap) {
+                String buttonUrl = extractStringObj(buttonMap.get("targetUrl"));
+                return detectOrderRole(buttonUrl);
+            }
+        }
+        return null;
+    }
+
+    private String detectOrderRole(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        String lower = raw.toLowerCase();
+        if (lower.contains("role=buyer") || lower.contains("orderrole=buyer") || lower.contains("buyer_order") || lower.contains("\"role\":\"buyer\"")) {
+            return "buyer";
+        }
+        if (lower.contains("role=seller") || lower.contains("orderrole=seller") || lower.contains("seller_order") || lower.contains("\"role\":\"seller\"")) {
+            return "seller";
+        }
+        return null;
+    }
+
+    private String extractOrderIdFromExtJson(String extJson) {
+        if (extJson == null || extJson.isBlank()) return null;
+        try {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> extMap = objectMapper.readValue(extJson, Map.class);
+            String updateKey = extractStringObj(extMap.get("updateKey"));
+            if (updateKey != null && !updateKey.isBlank()) {
+                String[] parts = updateKey.split(":");
+                if (parts.length >= 2) {
+                    if (parts[1].matches("\\d{10,}")) {
+                        return parts[1];
+                    }
+                    if (parts[0].matches("\\d{10,}")) {
+                        return parts[0];
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private String extractQueryParam(String url, String key) {
+        if (url == null || url.isEmpty() || key == null) return null;
+        String token = key + "=";
+        int idx = url.indexOf(token);
+        if (idx == -1) return null;
+        int start = idx + token.length();
+        int end = url.indexOf('&', start);
+        return end == -1 ? url.substring(start) : url.substring(start, end);
+    }
+
+    private String extractStringObj(Object value) {
+        return value != null ? value.toString() : null;
     }
     
     /**

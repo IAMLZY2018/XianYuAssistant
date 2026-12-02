@@ -1,17 +1,23 @@
 import { ref, computed, nextTick } from 'vue'
-import { getAccountList } from '@/api/account'
+import { useRoute } from 'vue-router'
+import { storeToRefs } from 'pinia'
 import { getMessageList } from '@/api/message'
 import { getGoodsList } from '@/api/goods'
 import { showInfo } from '@/utils'
-import type { Account } from '@/types'
 import type { ChatMessage } from '@/api/message'
 import type { GoodsItemWithConfig } from '@/api/goods'
+import { useAccountStore } from '@/stores/account'
 
 export function useMessageManager() {
+  const route = useRoute()
+  const accountStore = useAccountStore()
+  const { accounts, currentAccountId } = storeToRefs(accountStore)
   const loading = ref(false)
   const silentLoading = ref(false)
-  const accounts = ref<Account[]>([])
-  const selectedAccountId = ref<number | null>(null)
+  const selectedAccountId = computed({
+    get: () => currentAccountId.value,
+    set: (id: number | null) => accountStore.setCurrentAccountId(id)
+  })
   const goodsIdFilter = ref('')
   const messageList = ref<ChatMessage[]>([])
   const currentPage = ref(1)
@@ -25,6 +31,8 @@ export function useMessageManager() {
   const goodsTotal = ref(0)
   const goodsLoading = ref(false)
   const goodsListRef = ref<HTMLElement | null>(null)
+  let messageRequestSeq = 0
+  let goodsRequestSeq = 0
 
   // 手机端
   const isMobile = ref(false)
@@ -95,14 +103,23 @@ export function useMessageManager() {
   // 加载账号列表
   const loadAccounts = async () => {
     try {
-      const response = await getAccountList()
-      if (response.code === 0 || response.code === 200) {
-        accounts.value = response.data?.accounts || []
-        if (accounts.value.length > 0 && !selectedAccountId.value) {
-          selectedAccountId.value = accounts.value[0]?.id ?? null
-          await loadMessages()
-          await loadGoodsList()
-        }
+      await accountStore.fetchAccounts()
+      const queryValue = Array.isArray(route.query.accountId) ? route.query.accountId[0] : route.query.accountId
+      const queryId = queryValue ? Number(queryValue) : null
+      if (queryId && accounts.value.some(account => Number(account.id) === queryId)) {
+        accountStore.setCurrentAccountId(queryId)
+      } else {
+        accountStore.ensureValidSelection()
+      }
+      if (selectedAccountId.value) {
+        await Promise.all([loadMessages(), loadGoodsList()])
+      } else {
+        messageRequestSeq++
+        goodsRequestSeq++
+        messageList.value = []
+        total.value = 0
+        goodsList.value = []
+        goodsTotal.value = 0
       }
     } catch (error: any) {
       console.error('加载账号列表失败:', error)
@@ -112,9 +129,15 @@ export function useMessageManager() {
   // 加载消息列表
   const loadMessages = async (silent = false) => {
     if (!selectedAccountId.value) {
-      showInfo('请先选择账号')
+      messageRequestSeq++
+      messageList.value = []
+      total.value = 0
+      loading.value = false
+      silentLoading.value = false
       return
     }
+    const accountId = selectedAccountId.value
+    const requestSeq = ++messageRequestSeq
     if (!silent) {
       loading.value = true
     } else {
@@ -122,7 +145,7 @@ export function useMessageManager() {
     }
     try {
       const params: any = {
-        xianyuAccountId: selectedAccountId.value,
+        xianyuAccountId: accountId,
         pageNum: currentPage.value,
         pageSize: pageSize.value,
         filterCurrentAccount: filterCurrentAccount.value
@@ -131,6 +154,7 @@ export function useMessageManager() {
         params.xyGoodsId = goodsIdFilter.value
       }
       const response = await getMessageList(params)
+      if (requestSeq !== messageRequestSeq || accountId !== selectedAccountId.value) return
       if (response.code === 0 || response.code === 200) {
         const newList = response.data?.list || []
         const newTotal = response.data?.totalCount || 0
@@ -154,26 +178,38 @@ export function useMessageManager() {
       }
     } catch (error: any) {
       console.error('加载消息列表失败:', error)
-      if (!silent) {
+      if (requestSeq === messageRequestSeq && accountId === selectedAccountId.value && !silent) {
         messageList.value = []
+        total.value = 0
       }
     } finally {
-      loading.value = false
-      silentLoading.value = false
+      if (requestSeq === messageRequestSeq) {
+        loading.value = false
+        silentLoading.value = false
+      }
     }
   }
 
   // 加载商品列表
   const loadGoodsList = async () => {
-    if (!selectedAccountId.value) return
+    if (!selectedAccountId.value) {
+      goodsRequestSeq++
+      goodsList.value = []
+      goodsTotal.value = 0
+      goodsLoading.value = false
+      return
+    }
+    const accountId = selectedAccountId.value
+    const requestSeq = ++goodsRequestSeq
     goodsLoading.value = true
     try {
       const params: any = {
-        xianyuAccountId: selectedAccountId.value,
+        xianyuAccountId: accountId,
         pageNum: goodsCurrentPage.value,
         pageSize: 20
       }
       const response = await getGoodsList(params)
+      if (requestSeq !== goodsRequestSeq || accountId !== selectedAccountId.value) return
       if (response.code === 0 || response.code === 200) {
         if (goodsCurrentPage.value === 1) {
           goodsList.value = response.data?.itemsWithConfig || []
@@ -185,9 +221,12 @@ export function useMessageManager() {
       }
     } catch (error: any) {
       console.error('加载商品列表失败:', error)
-      goodsList.value = []
+      if (requestSeq === goodsRequestSeq && accountId === selectedAccountId.value) {
+        goodsList.value = []
+        goodsTotal.value = 0
+      }
     } finally {
-      goodsLoading.value = false
+      if (requestSeq === goodsRequestSeq) goodsLoading.value = false
     }
   }
 
@@ -220,6 +259,10 @@ export function useMessageManager() {
     currentPage.value = 1
     goodsCurrentPage.value = 1
     goodsIdFilter.value = ''
+    messageList.value = []
+    total.value = 0
+    goodsList.value = []
+    goodsTotal.value = 0
     loadMessages()
     loadGoodsList()
   }

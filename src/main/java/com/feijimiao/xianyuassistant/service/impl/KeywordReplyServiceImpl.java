@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.feijimiao.xianyuassistant.entity.XianyuGoodsConfig;
 import com.feijimiao.xianyuassistant.entity.XianyuKeywordReplyContent;
 import com.feijimiao.xianyuassistant.entity.XianyuKeywordReplyRule;
+import com.feijimiao.xianyuassistant.exception.BusinessException;
 import com.feijimiao.xianyuassistant.entity.bo.KeywordReplyRuleBO;
 import com.feijimiao.xianyuassistant.mapper.XianyuGoodsConfigMapper;
 import com.feijimiao.xianyuassistant.mapper.XianyuKeywordReplyContentMapper;
@@ -29,8 +30,17 @@ public class KeywordReplyServiceImpl implements KeywordReplyService {
     @Autowired
     private XianyuGoodsConfigMapper goodsConfigMapper;
 
+    @Autowired
+    private com.feijimiao.xianyuassistant.mapper.XianyuAccountMapper accountMapper;
+
+    @Autowired
+    private com.feijimiao.xianyuassistant.mapper.XianyuGoodsInfoMapper goodsInfoMapper;
+
     @Override
     public List<KeywordReplyRuleBO> getRules(Long accountId, String xyGoodsId) {
+        if (!ownsGoods(accountId, xyGoodsId)) {
+            return Collections.emptyList();
+        }
         List<XianyuKeywordReplyRule> rules = ruleMapper.selectByAccountAndGoodsId(accountId, xyGoodsId);
         if (rules == null || rules.isEmpty()) {
             return Collections.emptyList();
@@ -53,6 +63,7 @@ public class KeywordReplyServiceImpl implements KeywordReplyService {
 
     @Override
     public KeywordReplyRuleBO addRule(Long accountId, String xyGoodsId, String keyword) {
+        requireOwnedGoods(accountId, xyGoodsId);
         XianyuKeywordReplyRule existing = ruleMapper.selectByKeyword(accountId, xyGoodsId, keyword);
         if (existing != null) {
             return toRuleBO(existing, Collections.emptyList());
@@ -78,33 +89,29 @@ public class KeywordReplyServiceImpl implements KeywordReplyService {
     }
 
     @Override
-    public void deleteRule(Long ruleId) {
+    public void deleteRule(Long accountId, Long ruleId) {
+        requireOwnedRule(accountId, ruleId);
         contentMapper.deleteByRuleId(ruleId);
         ruleMapper.deleteById(ruleId);
     }
 
     @Override
-    public void updateKeyword(Long ruleId, String keyword) {
-        XianyuKeywordReplyRule rule = ruleMapper.selectById(ruleId);
-        if (rule == null) {
-            throw new RuntimeException("规则不存在: id=" + ruleId);
-        }
+    public void updateKeyword(Long accountId, Long ruleId, String keyword) {
+        XianyuKeywordReplyRule rule = requireOwnedRule(accountId, ruleId);
         rule.setKeyword(keyword);
         ruleMapper.updateById(rule);
     }
 
     @Override
-    public void updateMatchMode(Long ruleId, Integer matchMode) {
-        XianyuKeywordReplyRule rule = ruleMapper.selectById(ruleId);
-        if (rule == null) {
-            throw new RuntimeException("规则不存在: id=" + ruleId);
-        }
+    public void updateMatchMode(Long accountId, Long ruleId, Integer matchMode) {
+        XianyuKeywordReplyRule rule = requireOwnedRule(accountId, ruleId);
         rule.setMatchMode(matchMode);
         ruleMapper.updateById(rule);
     }
 
     @Override
     public KeywordReplyRuleBO ensureFallbackRule(Long accountId, String xyGoodsId) {
+        requireOwnedGoods(accountId, xyGoodsId);
         XianyuKeywordReplyRule existing = ruleMapper.selectFallback(accountId, xyGoodsId);
         if (existing != null) {
             List<XianyuKeywordReplyContent> contents = contentMapper.selectByRuleId(existing.getId());
@@ -131,7 +138,9 @@ public class KeywordReplyServiceImpl implements KeywordReplyService {
     }
 
     @Override
-    public KeywordReplyRuleBO.KeywordReplyContentBO addContent(Long ruleId, String replyText, String replyImageUrl) {
+    public KeywordReplyRuleBO.KeywordReplyContentBO addContent(Long accountId, Long ruleId,
+                                                               String replyText, String replyImageUrl) {
+        requireOwnedRule(accountId, ruleId);
         XianyuKeywordReplyContent content = new XianyuKeywordReplyContent();
         content.setRuleId(ruleId);
         content.setReplyText(replyText);
@@ -147,18 +156,16 @@ public class KeywordReplyServiceImpl implements KeywordReplyService {
     }
 
     @Override
-    public void updateContent(Long contentId, String replyText, String replyImageUrl) {
-        XianyuKeywordReplyContent content = contentMapper.selectById(contentId);
-        if (content == null) {
-            throw new RuntimeException("回复内容不存在: id=" + contentId);
-        }
+    public void updateContent(Long accountId, Long contentId, String replyText, String replyImageUrl) {
+        XianyuKeywordReplyContent content = requireOwnedContent(accountId, contentId);
         content.setReplyText(replyText);
         content.setReplyImageUrl(replyImageUrl);
         contentMapper.updateById(content);
     }
 
     @Override
-    public void deleteContent(Long contentId) {
+    public void deleteContent(Long accountId, Long contentId) {
+        requireOwnedContent(accountId, contentId);
         contentMapper.deleteById(contentId);
     }
 
@@ -235,5 +242,50 @@ public class KeywordReplyServiceImpl implements KeywordReplyService {
             return cbo;
         }).collect(Collectors.toList()));
         return bo;
+    }
+
+    private boolean accountExists(Long accountId) {
+        return accountId != null && accountId > 0 && accountMapper.selectById(accountId) != null;
+    }
+
+    private boolean ownsGoods(Long accountId, String xyGoodsId) {
+        if (!accountExists(accountId) || xyGoodsId == null || xyGoodsId.isBlank()) {
+            return false;
+        }
+        return goodsInfoMapper.selectCount(new LambdaQueryWrapper<com.feijimiao.xianyuassistant.entity.XianyuGoodsInfo>()
+                .eq(com.feijimiao.xianyuassistant.entity.XianyuGoodsInfo::getXianyuAccountId, accountId)
+                .eq(com.feijimiao.xianyuassistant.entity.XianyuGoodsInfo::getXyGoodId, xyGoodsId)) > 0;
+    }
+
+    private void requireOwnedGoods(Long accountId, String xyGoodsId) {
+        if (!ownsGoods(accountId, xyGoodsId)) {
+            throw new BusinessException("商品不存在或不属于当前账号");
+        }
+    }
+
+    private XianyuKeywordReplyRule requireOwnedRule(Long accountId, Long ruleId) {
+        if (!accountExists(accountId) || ruleId == null || ruleId <= 0) {
+            throw new BusinessException("关键词规则不存在或不属于当前账号");
+        }
+        XianyuKeywordReplyRule rule = ruleMapper.selectById(ruleId);
+        if (rule == null || !accountId.equals(rule.getXianyuAccountId())) {
+            throw new BusinessException("关键词规则不存在或不属于当前账号");
+        }
+        return rule;
+    }
+
+    private XianyuKeywordReplyContent requireOwnedContent(Long accountId, Long contentId) {
+        if (!accountExists(accountId) || contentId == null || contentId <= 0) {
+            throw new BusinessException("关键词回复内容不存在或不属于当前账号");
+        }
+        XianyuKeywordReplyContent content = contentMapper.selectById(contentId);
+        if (content == null) {
+            throw new BusinessException("关键词回复内容不存在或不属于当前账号");
+        }
+        XianyuKeywordReplyRule rule = ruleMapper.selectById(content.getRuleId());
+        if (rule == null || !accountId.equals(rule.getXianyuAccountId())) {
+            throw new BusinessException("关键词回复内容不存在或不属于当前账号");
+        }
+        return content;
     }
 }

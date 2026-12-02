@@ -20,6 +20,9 @@ public class QRLoginSession {
     private long expireTime = 300000; // 5分钟过期（毫秒）
     private Map<String, String> params = new HashMap<>();
     private String verificationUrl;
+    private Long targetAccountId;
+    private Long accountId;
+    private String errorMessage;
     
     public QRLoginSession(String sessionId) {
         this.sessionId = sessionId;

@@ -41,7 +41,7 @@ public class GoodsInfoServiceImpl implements GoodsInfoService {
     @Transactional(rollbackFor = Exception.class)
     public boolean saveOrUpdateGoodsInfo(ItemDTO itemDTO, Long xianyuAccountId) {
         try {
-            if (itemDTO == null || itemDTO.getDetailParams() == null) {
+            if (itemDTO == null || itemDTO.getDetailParams() == null || xianyuAccountId == null || xianyuAccountId <= 0) {
                 log.warn("商品信息为空，跳过保存");
                 return false;
             }
@@ -54,7 +54,8 @@ public class GoodsInfoServiceImpl implements GoodsInfoService {
             
             // 查询是否已存在
             LambdaQueryWrapper<XianyuGoodsInfo> queryWrapper = new LambdaQueryWrapper<>();
-            queryWrapper.eq(XianyuGoodsInfo::getXyGoodId, xyGoodId);
+            queryWrapper.eq(XianyuGoodsInfo::getXyGoodId, xyGoodId)
+                    .eq(XianyuGoodsInfo::getXianyuAccountId, xianyuAccountId);
             XianyuGoodsInfo existingGoods = goodsInfoMapper.selectOne(queryWrapper);
             
             // 构建商品信息
@@ -131,13 +132,17 @@ public class GoodsInfoServiceImpl implements GoodsInfoService {
     }
 
     @Override
-    public XianyuGoodsInfo getByXyGoodId(String xyGoodId) {
+    public XianyuGoodsInfo getByAccountIdAndXyGoodId(Long xianyuAccountId, String xyGoodId) {
         try {
+            if (xianyuAccountId == null || xianyuAccountId <= 0 || xyGoodId == null || xyGoodId.isBlank()) {
+                return null;
+            }
             LambdaQueryWrapper<XianyuGoodsInfo> queryWrapper = new LambdaQueryWrapper<>();
-            queryWrapper.eq(XianyuGoodsInfo::getXyGoodId, xyGoodId);
+            queryWrapper.eq(XianyuGoodsInfo::getXyGoodId, xyGoodId)
+                    .eq(XianyuGoodsInfo::getXianyuAccountId, xianyuAccountId);
             return goodsInfoMapper.selectOne(queryWrapper);
         } catch (Exception e) {
-            log.error("根据闲鱼商品ID查询商品信息失败: xyGoodId={}", xyGoodId, e);
+            log.error("根据账号和闲鱼商品ID查询商品信息失败: accountId={}, xyGoodId={}", xianyuAccountId, xyGoodId, e);
             return null;
         }
     }
@@ -258,10 +263,14 @@ public class GoodsInfoServiceImpl implements GoodsInfoService {
     
     @Override
     @Transactional(rollbackFor = Exception.class)
-    public boolean updateDetailInfo(String xyGoodId, String detailInfo) {
+    public boolean updateDetailInfo(Long xianyuAccountId, String xyGoodId, String detailInfo) {
         try {
+            if (xianyuAccountId == null || xianyuAccountId <= 0) {
+                return false;
+            }
             LambdaQueryWrapper<XianyuGoodsInfo> queryWrapper = new LambdaQueryWrapper<>();
-            queryWrapper.eq(XianyuGoodsInfo::getXyGoodId, xyGoodId);
+            queryWrapper.eq(XianyuGoodsInfo::getXyGoodId, xyGoodId)
+                    .eq(XianyuGoodsInfo::getXianyuAccountId, xianyuAccountId);
             XianyuGoodsInfo existingGoods = goodsInfoMapper.selectOne(queryWrapper);
             
             if (existingGoods == null) {
@@ -283,9 +292,13 @@ public class GoodsInfoServiceImpl implements GoodsInfoService {
     }
     
     @Override
-    public String getDetailInfoByGoodsId(String xyGoodId) {
+    public String getDetailInfoByGoodsId(Long xianyuAccountId, String xyGoodId) {
+        if (xianyuAccountId == null || xianyuAccountId <= 0) {
+            return null;
+        }
         LambdaQueryWrapper<XianyuGoodsInfo> queryWrapper = new LambdaQueryWrapper<>();
-        queryWrapper.eq(XianyuGoodsInfo::getXyGoodId, xyGoodId);
+        queryWrapper.eq(XianyuGoodsInfo::getXyGoodId, xyGoodId)
+                .eq(XianyuGoodsInfo::getXianyuAccountId, xianyuAccountId);
         XianyuGoodsInfo goods = goodsInfoMapper.selectOne(queryWrapper);
         return goods != null ? goods.getDetailInfo() : null;
     }
@@ -319,10 +332,14 @@ public class GoodsInfoServiceImpl implements GoodsInfoService {
 
     @Override
     @Transactional(rollbackFor = Exception.class)
-    public boolean updateSkuCount(String xyGoodId, int skuCount) {
+    public boolean updateSkuCount(Long xianyuAccountId, String xyGoodId, int skuCount) {
         try {
+            if (xianyuAccountId == null || xianyuAccountId <= 0) {
+                return false;
+            }
             LambdaQueryWrapper<XianyuGoodsInfo> queryWrapper = new LambdaQueryWrapper<>();
-            queryWrapper.eq(XianyuGoodsInfo::getXyGoodId, xyGoodId);
+            queryWrapper.eq(XianyuGoodsInfo::getXyGoodId, xyGoodId)
+                    .eq(XianyuGoodsInfo::getXianyuAccountId, xianyuAccountId);
             XianyuGoodsInfo existingGoods = goodsInfoMapper.selectOne(queryWrapper);
 
             if (existingGoods == null) {

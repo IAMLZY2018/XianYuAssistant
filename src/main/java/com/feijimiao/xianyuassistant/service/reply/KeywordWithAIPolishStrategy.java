@@ -125,7 +125,9 @@ public class KeywordWithAIPolishStrategy implements ReplyStrategy {
             String fixedMaterial = goodsConfig != null ? goodsConfig.getFixedMaterial() : null;
 
             XianyuGoodsInfo goodsInfo = goodsInfoMapper.selectOne(
-                    new LambdaQueryWrapper<XianyuGoodsInfo>().eq(XianyuGoodsInfo::getXyGoodId, xyGoodsId)
+                    new LambdaQueryWrapper<XianyuGoodsInfo>()
+                            .eq(XianyuGoodsInfo::getXianyuAccountId, accountId)
+                            .eq(XianyuGoodsInfo::getXyGoodId, xyGoodsId)
             );
             String goodsDetail = goodsInfo != null ? goodsInfo.getDetailInfo() : null;
 

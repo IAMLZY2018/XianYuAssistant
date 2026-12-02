@@ -13,21 +13,21 @@ public interface KamiConfigService {
 
     ResultObject<List<KamiConfigRespDTO>> getConfigsByAccountId(Long xianyuAccountId);
 
-    ResultObject<KamiConfigRespDTO> getConfigById(Long id);
+    ResultObject<KamiConfigRespDTO> getConfigById(Long id, Long xianyuAccountId);
 
-    ResultObject<Void> deleteConfig(Long id);
+    ResultObject<Void> deleteConfig(Long id, Long xianyuAccountId);
 
     ResultObject<KamiItemRespDTO> addKamiItem(KamiItemReqDTO reqDTO);
 
     ResultObject<Integer> batchImportKamiItems(KamiBatchImportReqDTO reqDTO);
 
-    ResultObject<List<KamiItemRespDTO>> getKamiItemsByConfigId(Long kamiConfigId);
+    ResultObject<List<KamiItemRespDTO>> getKamiItemsByConfigId(Long kamiConfigId, Long xianyuAccountId);
 
     ResultObject<List<KamiItemRespDTO>> getKamiItemsByConfigIdWithFilter(KamiItemQueryReqDTO reqDTO);
 
-    ResultObject<Void> deleteKamiItem(Long id);
+    ResultObject<Void> deleteKamiItem(Long id, Long xianyuAccountId);
 
-    ResultObject<Void> resetKamiItem(Long id);
+    ResultObject<Void> resetKamiItem(Long id, Long xianyuAccountId);
 
     XianyuKamiItem acquireKami(Long kamiConfigId, String orderId);
 

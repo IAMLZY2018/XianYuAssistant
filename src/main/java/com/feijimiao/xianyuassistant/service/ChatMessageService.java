@@ -44,7 +44,7 @@ public interface ChatMessageService {
     /**
      * 根据会话ID获取上下文消息（最近N条）
      * 
-     * @param reqDTO 查询请求参数（sid, limit）
+     * @param reqDTO 查询请求参数（xianyuAccountId, sid, limit）
      * @return 消息列表
      */
     ResultObject<?> getContextMessages(MsgContextReqDTO reqDTO);

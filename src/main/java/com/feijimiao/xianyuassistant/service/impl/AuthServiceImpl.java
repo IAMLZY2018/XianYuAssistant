@@ -256,6 +256,6 @@ public class AuthServiceImpl implements AuthService {
         // 删除缓存中的Token
         cacheService.remove("token:" + token);
 
-        log.info("[Auth] 退出登录成功: token={}", token);
+        log.info("[Auth] 退出登录成功");
     }
 }

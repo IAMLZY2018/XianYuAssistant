@@ -32,6 +32,9 @@ public class KamiConfigServiceImpl implements KamiConfigService {
     private XianyuKamiItemMapper kamiItemMapper;
 
     @Autowired
+    private com.feijimiao.xianyuassistant.mapper.XianyuAccountMapper accountMapper;
+
+    @Autowired
     private EmailNotifyService emailNotifyService;
 
     private final ReentrantLock acquireLock = new ReentrantLock();
@@ -45,11 +48,17 @@ public class KamiConfigServiceImpl implements KamiConfigService {
     @Override
     public ResultObject<KamiConfigRespDTO> createOrUpdateConfig(KamiConfigReqDTO reqDTO) {
         try {
+            if (!accountExists(reqDTO.getXianyuAccountId())) {
+                return ResultObject.validateFailed("闲鱼账号不存在");
+            }
             XianyuKamiConfig config;
             if (reqDTO.getId() != null) {
                 config = kamiConfigMapper.selectById(reqDTO.getId());
                 if (config == null) {
                     return ResultObject.failed("卡密配置不存在");
+                }
+                if (!reqDTO.getXianyuAccountId().equals(config.getXianyuAccountId())) {
+                    return ResultObject.failed("卡密配置不属于当前账号，禁止修改");
                 }
             } else {
                 config = new XianyuKamiConfig();
@@ -87,6 +96,9 @@ public class KamiConfigServiceImpl implements KamiConfigService {
     @Override
     public ResultObject<List<KamiConfigRespDTO>> getConfigsByAccountId(Long xianyuAccountId) {
         try {
+            if (!accountExists(xianyuAccountId)) {
+                return ResultObject.validateFailed("闲鱼账号不存在");
+            }
             List<XianyuKamiConfig> configs = kamiConfigMapper.findByAccountId(xianyuAccountId);
             List<KamiConfigRespDTO> result = configs.stream()
                     .map(this::toConfigRespDTO)
@@ -99,11 +111,11 @@ public class KamiConfigServiceImpl implements KamiConfigService {
     }
 
     @Override
-    public ResultObject<KamiConfigRespDTO> getConfigById(Long id) {
+    public ResultObject<KamiConfigRespDTO> getConfigById(Long id, Long xianyuAccountId) {
         try {
-            XianyuKamiConfig config = kamiConfigMapper.selectById(id);
+            XianyuKamiConfig config = findOwnedConfig(id, xianyuAccountId);
             if (config == null) {
-                return ResultObject.failed("卡密配置不存在");
+                return ResultObject.failed("卡密配置不存在或不属于当前账号");
             }
             return ResultObject.success(toConfigRespDTO(config));
         } catch (Exception e) {
@@ -114,8 +126,11 @@ public class KamiConfigServiceImpl implements KamiConfigService {
 
     @Override
     @Transactional
-    public ResultObject<Void> deleteConfig(Long id) {
+    public ResultObject<Void> deleteConfig(Long id, Long xianyuAccountId) {
         try {
+            if (findOwnedConfig(id, xianyuAccountId) == null) {
+                return ResultObject.failed("卡密配置不存在或不属于当前账号");
+            }
             List<XianyuKamiItem> items = kamiItemMapper.findByConfigId(id);
             for (XianyuKamiItem item : items) {
                 kamiItemMapper.deleteById(item.getId());
@@ -132,9 +147,9 @@ public class KamiConfigServiceImpl implements KamiConfigService {
     @Transactional
     public ResultObject<KamiItemRespDTO> addKamiItem(KamiItemReqDTO reqDTO) {
         try {
-            XianyuKamiConfig config = kamiConfigMapper.selectById(reqDTO.getKamiConfigId());
+            XianyuKamiConfig config = findOwnedConfig(reqDTO.getKamiConfigId(), reqDTO.getXianyuAccountId());
             if (config == null) {
-                return ResultObject.failed("卡密配置不存在");
+                return ResultObject.failed("卡密配置不存在或不属于当前账号");
             }
             XianyuKamiItem item = new XianyuKamiItem();
             item.setKamiConfigId(reqDTO.getKamiConfigId());
@@ -161,9 +176,9 @@ public class KamiConfigServiceImpl implements KamiConfigService {
     @Transactional
     public ResultObject<Integer> batchImportKamiItems(KamiBatchImportReqDTO reqDTO) {
         try {
-            XianyuKamiConfig config = kamiConfigMapper.selectById(reqDTO.getKamiConfigId());
+            XianyuKamiConfig config = findOwnedConfig(reqDTO.getKamiConfigId(), reqDTO.getXianyuAccountId());
             if (config == null) {
-                return ResultObject.failed("卡密配置不存在");
+                return ResultObject.failed("卡密配置不存在或不属于当前账号");
             }
             String[] lines = reqDTO.getKamiContents().split("\\r?\\n");
             int baseOrder = kamiItemMapper.countByConfigId(reqDTO.getKamiConfigId());
@@ -196,8 +211,11 @@ public class KamiConfigServiceImpl implements KamiConfigService {
     }
 
     @Override
-    public ResultObject<List<KamiItemRespDTO>> getKamiItemsByConfigId(Long kamiConfigId) {
+    public ResultObject<List<KamiItemRespDTO>> getKamiItemsByConfigId(Long kamiConfigId, Long xianyuAccountId) {
         try {
+            if (findOwnedConfig(kamiConfigId, xianyuAccountId) == null) {
+                return ResultObject.failed("卡密配置不存在或不属于当前账号");
+            }
             List<XianyuKamiItem> items = kamiItemMapper.findByConfigId(kamiConfigId);
             List<KamiItemRespDTO> result = items.stream()
                     .map(this::toItemRespDTO)
@@ -212,6 +230,9 @@ public class KamiConfigServiceImpl implements KamiConfigService {
     @Override
     public ResultObject<List<KamiItemRespDTO>> getKamiItemsByConfigIdWithFilter(KamiItemQueryReqDTO reqDTO) {
         try {
+            if (findOwnedConfig(reqDTO.getKamiConfigId(), reqDTO.getXianyuAccountId()) == null) {
+                return ResultObject.failed("卡密配置不存在或不属于当前账号");
+            }
             List<XianyuKamiItem> items = kamiItemMapper.findByConfigIdWithFilter(
                     reqDTO.getKamiConfigId(), 
                     reqDTO.getStatus(), 
@@ -228,11 +249,11 @@ public class KamiConfigServiceImpl implements KamiConfigService {
 
     @Override
     @Transactional
-    public ResultObject<Void> deleteKamiItem(Long id) {
+    public ResultObject<Void> deleteKamiItem(Long id, Long xianyuAccountId) {
         try {
             XianyuKamiItem item = kamiItemMapper.selectById(id);
-            if (item == null) {
-                return ResultObject.failed("卡密不存在");
+            if (item == null || findOwnedConfig(item.getKamiConfigId(), xianyuAccountId) == null) {
+                return ResultObject.failed("卡密不存在或不属于当前账号");
             }
             kamiItemMapper.deleteById(id);
             refreshConfigCounts(item.getKamiConfigId());
@@ -245,8 +266,12 @@ public class KamiConfigServiceImpl implements KamiConfigService {
 
     @Override
     @Transactional
-    public ResultObject<Void> resetKamiItem(Long id) {
+    public ResultObject<Void> resetKamiItem(Long id, Long xianyuAccountId) {
         try {
+            XianyuKamiItem item = kamiItemMapper.selectById(id);
+            if (item == null || findOwnedConfig(item.getKamiConfigId(), xianyuAccountId) == null) {
+                return ResultObject.failed("卡密不存在或不属于当前账号");
+            }
             int rows = kamiItemMapper.markUnused(id);
             if (rows == 0) {
                 return ResultObject.failed("卡密状态重置失败，可能已是未使用状态");
@@ -320,6 +345,9 @@ public class KamiConfigServiceImpl implements KamiConfigService {
     @Override
     public ResultObject<List<KamiItemRespDTO>> exportKamiItems(KamiExportReqDTO reqDTO) {
         try {
+            if (findOwnedConfig(reqDTO.getKamiConfigId(), reqDTO.getXianyuAccountId()) == null) {
+                return ResultObject.failed("卡密配置不存在或不属于当前账号");
+            }
             List<XianyuKamiItem> items = new ArrayList<>();
             boolean includeUnused = reqDTO.getIncludeUnused() != null && reqDTO.getIncludeUnused();
             boolean includeUsed = reqDTO.getIncludeUsed() != null && reqDTO.getIncludeUsed();
@@ -351,6 +379,18 @@ public class KamiConfigServiceImpl implements KamiConfigService {
             config.setUsedCount(used);
             kamiConfigMapper.updateById(config);
         }
+    }
+
+    private boolean accountExists(Long accountId) {
+        return accountId != null && accountId > 0 && accountMapper.selectById(accountId) != null;
+    }
+
+    private XianyuKamiConfig findOwnedConfig(Long configId, Long accountId) {
+        if (!accountExists(accountId) || configId == null || configId <= 0) {
+            return null;
+        }
+        XianyuKamiConfig config = kamiConfigMapper.selectById(configId);
+        return config != null && accountId.equals(config.getXianyuAccountId()) ? config : null;
     }
 
     private KamiConfigRespDTO toConfigRespDTO(XianyuKamiConfig config) {

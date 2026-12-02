@@ -164,21 +164,21 @@ public class ItemDetailSyncServiceImpl implements ItemDetailSyncService {
             String extractedDesc = extractDescFromDetailJson(response);
             
             if (extractedDesc != null && !extractedDesc.isEmpty()) {
-                goodsInfoService.updateDetailInfo(itemId, extractedDesc);
+                goodsInfoService.updateDetailInfo(accountId, itemId, extractedDesc);
             }
 
             List<XianyuGoodsSku> skuList = ItemDetailUtils.extractSkuList(response);
             if (!skuList.isEmpty()) {
                 goodsSkuService.saveSkus(itemId, accountId, skuList);
-                goodsInfoService.updateSkuCount(itemId, skuList.size());
+                goodsInfoService.updateSkuCount(accountId, itemId, skuList.size());
                 List<XianyuGoodsSkuProperty> propertyList = ItemDetailUtils.extractSkuPropertyList(response);
                 if (!propertyList.isEmpty()) {
                     goodsSkuPropertyService.saveProperties(itemId, accountId, propertyList);
                 }
             } else {
-                goodsSkuService.deleteByXyGoodsId(itemId);
-                goodsSkuPropertyService.deleteByXyGoodsId(itemId);
-                goodsInfoService.updateSkuCount(itemId, 0);
+                goodsSkuService.deleteByAccountIdAndXyGoodsId(accountId, itemId);
+                goodsSkuPropertyService.deleteByAccountIdAndXyGoodsId(accountId, itemId);
+                goodsInfoService.updateSkuCount(accountId, itemId, 0);
             }
 
             log.debug("商品详情同步成功: itemId={}", itemId);

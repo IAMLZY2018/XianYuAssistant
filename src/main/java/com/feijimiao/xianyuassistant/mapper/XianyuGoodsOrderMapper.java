@@ -11,8 +11,8 @@ import java.util.List;
 @Mapper
 public interface XianyuGoodsOrderMapper {
     
-    @Insert("INSERT INTO xianyu_goods_order (xianyu_account_id, xianyu_goods_id, xy_goods_id, pnm_id, order_id, buyer_user_id, buyer_user_name, sid, content, state, fail_reason, confirm_state, goods_title, sku_name, order_create_time, pay_success_time, consign_time, total_price, buy_num) " +
-            "VALUES (#{xianyuAccountId}, #{xianyuGoodsId}, #{xyGoodsId}, #{pnmId}, #{orderId}, #{buyerUserId}, #{buyerUserName}, #{sid}, #{content}, #{state}, #{failReason}, #{confirmState}, #{goodsTitle}, #{skuName}, #{orderCreateTime}, #{paySuccessTime}, #{consignTime}, #{totalPrice}, #{buyNum})")
+    @Insert("INSERT INTO xianyu_goods_order (xianyu_account_id, xianyu_goods_id, xy_goods_id, pnm_id, order_id, buyer_user_id, buyer_user_name, sid, content, state, fail_reason, confirm_state, goods_title, sku_name, order_create_time, pay_success_time, consign_time, total_price, buy_num, is_bargain, bargain_stage) " +
+            "VALUES (#{xianyuAccountId}, #{xianyuGoodsId}, #{xyGoodsId}, #{pnmId}, #{orderId}, #{buyerUserId}, #{buyerUserName}, #{sid}, #{content}, #{state}, #{failReason}, #{confirmState}, #{goodsTitle}, #{skuName}, #{orderCreateTime}, #{paySuccessTime}, #{consignTime}, #{totalPrice}, #{buyNum}, COALESCE(#{isBargain}, 0), #{bargainStage})")
     @Options(useGeneratedKeys = true, keyProperty = "id")
     int insert(XianyuGoodsOrder record);
     
@@ -58,7 +58,9 @@ public interface XianyuGoodsOrderMapper {
         @Result(property = "paySuccessTime", column = "pay_success_time"),
         @Result(property = "consignTime", column = "consign_time"),
         @Result(property = "totalPrice", column = "total_price"),
-        @Result(property = "buyNum", column = "buy_num")
+        @Result(property = "buyNum", column = "buy_num"),
+        @Result(property = "isBargain", column = "is_bargain"),
+        @Result(property = "bargainStage", column = "bargain_stage")
     })
     List<XianyuGoodsOrder> selectByAccountIdWithPage(
             @Param("accountId") Long accountId,
@@ -101,20 +103,25 @@ public interface XianyuGoodsOrderMapper {
     @Select("SELECT * FROM xianyu_goods_order WHERE xianyu_account_id = #{accountId} AND pnm_id = #{pnmId}")
     XianyuGoodsOrder selectByPnmId(@Param("accountId") Long accountId, @Param("pnmId") String pnmId);
 
-    @Select("SELECT COUNT(*) FROM xianyu_goods_order WHERE date(create_time) = date('now', '-1 day', 'localtime')")
-    int countYesterdayOrders();
+    @Select("<script>SELECT COUNT(*) FROM xianyu_goods_order WHERE date(create_time) = date('now', '-1 day', 'localtime')" +
+            "<if test='accountId != null'> AND xianyu_account_id = #{accountId}</if></script>")
+    int countYesterdayOrders(@Param("accountId") Long accountId);
 
-    @Select("SELECT COUNT(*) FROM xianyu_goods_order WHERE state = 1")
-    int countDeliverySuccess();
+    @Select("<script>SELECT COUNT(*) FROM xianyu_goods_order WHERE state = 1" +
+            "<if test='accountId != null'> AND xianyu_account_id = #{accountId}</if></script>")
+    int countDeliverySuccess(@Param("accountId") Long accountId);
 
-    @Select("SELECT COUNT(*) FROM xianyu_goods_order WHERE state = -1")
-    int countDeliveryFail();
+    @Select("<script>SELECT COUNT(*) FROM xianyu_goods_order WHERE state = -1" +
+            "<if test='accountId != null'> AND xianyu_account_id = #{accountId}</if></script>")
+    int countDeliveryFail(@Param("accountId") Long accountId);
 
-    @Select("SELECT COUNT(*) FROM xianyu_goods_order")
-    int countAllOrders();
+    @Select("<script>SELECT COUNT(*) FROM xianyu_goods_order" +
+            "<where><if test='accountId != null'>xianyu_account_id = #{accountId}</if></where></script>")
+    int countAllOrders(@Param("accountId") Long accountId);
 
-    @Select("SELECT COUNT(*) FROM xianyu_goods_order WHERE date(create_time) = #{date}")
-    int countOrdersByDate(@Param("date") String date);
+    @Select("<script>SELECT COUNT(*) FROM xianyu_goods_order WHERE date(create_time) = #{date}" +
+            "<if test='accountId != null'> AND xianyu_account_id = #{accountId}</if></script>")
+    int countOrdersByDate(@Param("date") String date, @Param("accountId") Long accountId);
 
     @Select("<script>" +
             "SELECT r.*, g.title as goods_title " +
@@ -157,7 +164,9 @@ public interface XianyuGoodsOrderMapper {
         @Result(property = "paySuccessTime", column = "pay_success_time"),
         @Result(property = "consignTime", column = "consign_time"),
         @Result(property = "totalPrice", column = "total_price"),
-        @Result(property = "buyNum", column = "buy_num")
+        @Result(property = "buyNum", column = "buy_num"),
+        @Result(property = "isBargain", column = "is_bargain"),
+        @Result(property = "bargainStage", column = "bargain_stage")
     })
     List<XianyuGoodsOrder> selectByConditionWithPage(
             @Param("accountId") Long accountId,
@@ -186,14 +195,17 @@ public interface XianyuGoodsOrderMapper {
             "</script>")
     long countByCondition(@Param("accountId") Long accountId, @Param("xyGoodsId") String xyGoodsId, @Param("orderStatus") Integer orderStatus, @Param("keyword") String keyword);
 
-    @Select("SELECT COUNT(*) FROM xianyu_goods_order WHERE state = 1 AND date(create_time) = #{date}")
-    int countDeliverySuccessByDate(@Param("date") String date);
+    @Select("<script>SELECT COUNT(*) FROM xianyu_goods_order WHERE state = 1 AND date(create_time) = #{date}" +
+            "<if test='accountId != null'> AND xianyu_account_id = #{accountId}</if></script>")
+    int countDeliverySuccessByDate(@Param("date") String date, @Param("accountId") Long accountId);
 
-    @Select("SELECT COUNT(*) FROM xianyu_goods_order WHERE state = -1 AND date(create_time) = #{date}")
-    int countDeliveryFailByDate(@Param("date") String date);
+    @Select("<script>SELECT COUNT(*) FROM xianyu_goods_order WHERE state = -1 AND date(create_time) = #{date}" +
+            "<if test='accountId != null'> AND xianyu_account_id = #{accountId}</if></script>")
+    int countDeliveryFailByDate(@Param("date") String date, @Param("accountId") Long accountId);
 
-    @Select("SELECT COALESCE(SUM(CAST(total_price AS REAL)), 0) FROM xianyu_goods_order WHERE state = 1 AND confirm_state = 1")
-    double sumDeliverySuccessAmount();
+    @Select("<script>SELECT COALESCE(SUM(CAST(total_price AS REAL)), 0) FROM xianyu_goods_order WHERE state = 1 AND confirm_state = 1" +
+            "<if test='accountId != null'> AND xianyu_account_id = #{accountId}</if></script>")
+    double sumDeliverySuccessAmount(@Param("accountId") Long accountId);
 
     @Update("UPDATE xianyu_goods_order SET sku_name = #{skuName} WHERE id = #{id}")
     int updateSkuName(@Param("id") Long id, @Param("skuName") String skuName);
@@ -201,9 +213,22 @@ public interface XianyuGoodsOrderMapper {
     @Update("UPDATE xianyu_goods_order SET buyer_user_name = #{buyerUserName}, order_create_time = #{orderCreateTime}, pay_success_time = #{paySuccessTime}, consign_time = #{consignTime}, sku_name = #{skuName}, goods_title = #{goodsTitle}, total_price = #{totalPrice}, buy_num = #{buyNum} WHERE id = #{id}")
     int updateOrderDetail(@Param("id") Long id, @Param("buyerUserName") String buyerUserName, @Param("orderCreateTime") String orderCreateTime, @Param("paySuccessTime") String paySuccessTime, @Param("consignTime") String consignTime, @Param("skuName") String skuName, @Param("goodsTitle") String goodsTitle, @Param("totalPrice") String totalPrice, @Param("buyNum") Integer buyNum);
 
-    @Select("SELECT COALESCE(SUM(CAST(total_price AS REAL)), 0) FROM xianyu_goods_order WHERE state = 1 AND confirm_state = 1 AND date(create_time) = #{date}")
-    double sumDeliverySuccessAmountByDate(@Param("date") String date);
+    @Select("<script>SELECT COALESCE(SUM(CAST(total_price AS REAL)), 0) FROM xianyu_goods_order WHERE state = 1 AND confirm_state = 1 AND date(create_time) = #{date}" +
+            "<if test='accountId != null'> AND xianyu_account_id = #{accountId}</if></script>")
+    double sumDeliverySuccessAmountByDate(@Param("date") String date, @Param("accountId") Long accountId);
 
-    @Select("SELECT COALESCE(SUM(CAST(total_price AS REAL)), 0) FROM xianyu_goods_order WHERE state = 1 AND confirm_state = 1 AND date(create_time) >= #{startDate} AND date(create_time) <= #{endDate}")
-    double sumDeliverySuccessAmountByDateRange(@Param("startDate") String startDate, @Param("endDate") String endDate);
+    @Select("<script>SELECT COALESCE(SUM(CAST(total_price AS REAL)), 0) FROM xianyu_goods_order WHERE state = 1 AND confirm_state = 1 AND date(create_time) &gt;= #{startDate} AND date(create_time) &lt;= #{endDate}" +
+            "<if test='accountId != null'> AND xianyu_account_id = #{accountId}</if></script>")
+    double sumDeliverySuccessAmountByDateRange(@Param("startDate") String startDate, @Param("endDate") String endDate,
+                                               @Param("accountId") Long accountId);
+
+    @Update("UPDATE xianyu_goods_order SET is_bargain = #{isBargain}, bargain_stage = #{bargainStage}, fail_reason = #{failReason} WHERE id = #{id}")
+    int updateBargainStage(@Param("id") Long id, @Param("isBargain") Integer isBargain, @Param("bargainStage") String bargainStage, @Param("failReason") String failReason);
+
+    @Update("UPDATE xianyu_goods_order SET is_bargain = 1, bargain_stage = #{bargainStage}, " +
+            "sid = COALESCE(NULLIF(#{sid}, ''), sid), " +
+            "buyer_user_id = COALESCE(NULLIF(#{buyerUserId}, ''), buyer_user_id), " +
+            "buyer_user_name = COALESCE(NULLIF(#{buyerUserName}, ''), buyer_user_name), " +
+            "fail_reason = NULL WHERE id = #{id}")
+    int markBargainReady(@Param("id") Long id, @Param("sid") String sid, @Param("buyerUserId") String buyerUserId, @Param("buyerUserName") String buyerUserName, @Param("bargainStage") String bargainStage);
 }

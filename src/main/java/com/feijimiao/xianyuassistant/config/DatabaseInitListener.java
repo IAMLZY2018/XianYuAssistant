@@ -60,6 +60,9 @@ public class DatabaseInitListener implements ApplicationListener<ApplicationRead
             
             // 2. 检查并创建缺失的表
             checkAndCreateTables(stmt, schema);
+
+            // 显式迁移存量账号表；重复启动时只检查，不重复 ALTER。
+            ensureColumnExists(conn, "xianyu_account", "auto_connect", "TINYINT DEFAULT 1");
             
             // 3. 检查并添加缺失的字段
             checkAndAddColumns(stmt, schema);
@@ -216,6 +219,10 @@ public class DatabaseInitListener implements ApplicationListener<ApplicationRead
         for (Map.Entry<String, SqlSchemaParser.IndexDefinition> entry : schema.getIndexes().entrySet()) {
             String indexName = entry.getKey();
             SqlSchemaParser.IndexDefinition index = entry.getValue();
+
+            if (shouldSkipUniqueAccountIndex(stmt, indexName)) {
+                continue;
+            }
             
             if (!existingIndexes.contains(indexName)) {
                 log.info("  ➕ 创建索引: {}", indexName);
@@ -231,6 +238,48 @@ public class DatabaseInitListener implements ApplicationListener<ApplicationRead
         } else {
             log.info("✓ 所有索引都已存在");
         }
+    }
+
+    private void ensureColumnExists(Connection conn, String tableName, String columnName, String columnDef)
+            throws Exception {
+        if (!tableName.matches("[A-Za-z_][A-Za-z0-9_]*")
+                || !columnName.matches("[A-Za-z_][A-Za-z0-9_]*")) {
+            throw new IllegalArgumentException("数据库迁移标识符无效");
+        }
+        try (Statement statement = conn.createStatement();
+             ResultSet columns = statement.executeQuery("PRAGMA table_info(" + tableName + ")")) {
+            while (columns.next()) {
+                if (columnName.equalsIgnoreCase(columns.getString("name"))) {
+                    return;
+                }
+            }
+        }
+        try (Statement statement = conn.createStatement()) {
+            statement.execute("ALTER TABLE " + tableName + " ADD COLUMN " + columnName + " " + columnDef);
+            log.info("已幂等迁移字段: {}.{}", tableName, columnName);
+        }
+    }
+
+    private boolean shouldSkipUniqueAccountIndex(Statement statement, String indexName) throws Exception {
+        String duplicateQuery;
+        if ("idx_account_unb_unique".equalsIgnoreCase(indexName)) {
+            duplicateQuery = "SELECT COUNT(*) FROM (SELECT unb FROM xianyu_account "
+                    + "WHERE unb IS NOT NULL AND TRIM(unb) != '' GROUP BY unb HAVING COUNT(*) > 1)";
+        } else if ("idx_cookie_account_id_unique".equalsIgnoreCase(indexName)) {
+            duplicateQuery = "SELECT COUNT(*) FROM (SELECT xianyu_account_id FROM xianyu_cookie "
+                    + "GROUP BY xianyu_account_id HAVING COUNT(*) > 1)";
+        } else {
+            return false;
+        }
+        try (ResultSet resultSet = statement.executeQuery(duplicateQuery)) {
+            int duplicateGroups = resultSet.next() ? resultSet.getInt(1) : 0;
+            if (duplicateGroups > 0) {
+                log.warn("检测到 {} 个重复键组，跳过唯一索引 {}；请人工核对，数据未删除",
+                        duplicateGroups, indexName);
+                return true;
+            }
+        }
+        return false;
     }
     
     /**

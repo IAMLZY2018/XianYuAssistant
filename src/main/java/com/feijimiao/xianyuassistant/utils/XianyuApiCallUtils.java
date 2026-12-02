@@ -3,11 +3,14 @@ package com.feijimiao.xianyuassistant.utils;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Component;
 
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * 闲鱼API调用工具类（带自动刷新机制）
@@ -22,8 +25,16 @@ public class XianyuApiCallUtils {
     
     @Autowired
     private com.feijimiao.xianyuassistant.service.AccountService accountService;
+
+    @Autowired
+    @Lazy
+    private com.feijimiao.xianyuassistant.service.AccountRiskGuardService riskGuardService;
+
+    @Autowired
+    private com.feijimiao.xianyuassistant.service.AccountMtopPacer accountMtopPacer;
     
     private final ObjectMapper objectMapper = new ObjectMapper();
+    private final ConcurrentHashMap<Long, ReentrantLock> cookieUpdateLocks = new ConcurrentHashMap<>();
     
     /**
      * 最大重试次数
@@ -81,6 +92,11 @@ public class XianyuApiCallUtils {
                                            Map<String, String> extraQueryParams,
                                            int retryCount) {
         try {
+            if (riskGuardService != null && !riskGuardService.isOperationAllowed(accountId, "INTERACTIVE")) {
+                return new ApiCallResult(false, null, "账号当前处于风控冷却或人工处理状态", false);
+            }
+            accountMtopPacer.acquireSlotAndWait(String.valueOf(accountId),
+                    com.feijimiao.xianyuassistant.service.AccountMtopPacer.PacingTier.INTERACTIVE);
             XianyuApiUtils.ApiCallResultWithHeaders result = XianyuApiUtils.callApiWithHeaders(apiName, dataMap, cookiesStr, null, null, extraHeaders, extraQueryParams);
 
             String response = result.getBody();
@@ -113,6 +129,9 @@ public class XianyuApiCallUtils {
 
             // 4. 检查是否成功
             if (retCode.contains("SUCCESS")) {
+                if (riskGuardService != null) {
+                    riskGuardService.recordSuccess(accountId, "INTERACTIVE");
+                }
                 log.info("【账号{}】API调用成功: {}", accountId, apiName);
                 return new ApiCallResult(true, response, null, false);
             }
@@ -141,7 +160,8 @@ public class XianyuApiCallUtils {
                     String newCookieStr = accountService.getCookieByAccountId(accountId);
                     if (newCookieStr != null && !newCookieStr.isEmpty()) {
                         // 递归调用，重试API
-                        return callApiWithRetry(accountId, apiName, dataMap, newCookieStr, retryCount + 1);
+                        return callApiWithRetry(accountId, apiName, dataMap, newCookieStr,
+                                extraHeaders, extraQueryParams, retryCount + 1);
                     } else {
                         log.error("【账号{}】获取新Cookie失败", accountId);
                     }
@@ -154,6 +174,9 @@ public class XianyuApiCallUtils {
 
             // 6. 检查是否触发风控
             if (isRiskControl(retCode)) {
+                if (riskGuardService != null) {
+                    riskGuardService.recordFailure(accountId, "INTERACTIVE", retCode, retCode, null);
+                }
                 log.error("【账号{}】触发风控: {}", accountId, retCode);
                 return new ApiCallResult(false, response, "触发风控，需要人工处理", false);
             }
@@ -177,20 +200,25 @@ public class XianyuApiCallUtils {
      * @param setCookieHeaders 响应中的Set-Cookie列表
      */
     private void updateCookiesFromResponse(Long accountId, String currentCookieStr, List<String> setCookieHeaders) {
+        ReentrantLock accountLock = cookieUpdateLocks.computeIfAbsent(accountId, ignored -> new ReentrantLock());
+        accountLock.lock();
         try {
-            // 合并Cookie
-            String newCookieStr = mergeCookies(currentCookieStr, setCookieHeaders);
+            String latestCookie = accountService.getCookieByAccountId(accountId);
+            if (latestCookie == null || latestCookie.isEmpty()) {
+                latestCookie = currentCookieStr;
+            }
+            String newCookieStr = mergeCookies(latestCookie, setCookieHeaders);
 
-            // 清理重复Cookie
             newCookieStr = cookieRefreshService.clearDuplicateCookies(newCookieStr);
 
-            // 更新数据库中的Cookie
-            if (!newCookieStr.equals(currentCookieStr)) {
+            if (!newCookieStr.equals(latestCookie)) {
                 accountService.updateCookie(accountId, newCookieStr);
                 log.info("【账号{}】Cookie已从响应Set-Cookie更新到数据库", accountId);
             }
         } catch (Exception e) {
             log.error("【账号{}】处理响应Set-Cookie失败", accountId, e);
+        } finally {
+            accountLock.unlock();
         }
     }
 

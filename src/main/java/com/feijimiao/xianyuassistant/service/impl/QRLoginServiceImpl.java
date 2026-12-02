@@ -4,6 +4,8 @@ import com.feijimiao.xianyuassistant.controller.dto.QRLoginResponse;
 import com.feijimiao.xianyuassistant.controller.dto.QRLoginSession;
 import com.feijimiao.xianyuassistant.controller.dto.QRStatusResponse;
 import com.feijimiao.xianyuassistant.service.QRLoginService;
+import com.feijimiao.xianyuassistant.mapper.XianyuAccountMapper;
+import com.feijimiao.xianyuassistant.entity.XianyuAccount;
 import com.feijimiao.xianyuassistant.utils.CookieUtils;
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
@@ -42,6 +44,9 @@ public class QRLoginServiceImpl implements QRLoginService {
     
     @Autowired
     private com.feijimiao.xianyuassistant.service.AccountService accountService;
+
+    @Autowired
+    private XianyuAccountMapper accountMapper;
     
     private static final String HOST = "https://passport.goofish.com";
     private static final String API_MINI_LOGIN = HOST + "/mini_login.htm";
@@ -61,7 +66,7 @@ public class QRLoginServiceImpl implements QRLoginService {
     private Headers generateHeaders() {
         // 注意：不要手动设置Accept-Encoding，让OkHttp自动处理gzip
         return new Headers.Builder()
-                .add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+                .add("User-Agent", com.feijimiao.xianyuassistant.config.BrowserFingerprintProvider.userAgent())
                 .add("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8")
                 .add("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
                 .add("Upgrade-Insecure-Requests", "1")
@@ -71,7 +76,7 @@ public class QRLoginServiceImpl implements QRLoginService {
     private Headers generateApiHeaders() {
         // 注意：不要手动设置Accept-Encoding，让OkHttp自动处理gzip
         return new Headers.Builder()
-                .add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+                .add("User-Agent", com.feijimiao.xianyuassistant.config.BrowserFingerprintProvider.userAgent())
                 .add("Accept", "application/json, text/plain, */*")
                 .add("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
                 .add("Referer", "https://passport.goofish.com/")
@@ -108,7 +113,7 @@ public class QRLoginServiceImpl implements QRLoginService {
                     String[] parts = cookie.split(";")[0].split("=", 2);
                     if (parts.length == 2) {
                         session.getCookies().put(parts[0], parts[1]);
-                        log.debug("提取到Cookie: {} = {}", parts[0], parts[1].substring(0, Math.min(20, parts[1].length())));
+                        log.debug("提取到Cookie字段: {}", parts[0]);
                     }
                 }
                 
@@ -117,7 +122,7 @@ public class QRLoginServiceImpl implements QRLoginService {
                 String token = "";
                 if (mh5tk != null && mh5tk.contains("_")) {
                     token = mh5tk.split("_")[0];
-                    log.info("提取到_m_h5_tk token: {}", token.substring(0, Math.min(10, token.length())));
+                    log.info("已提取_m_h5_tk token，长度={}", token.length());
                 } else {
                     log.warn("未找到_m_h5_tk，当前cookies: {}", session.getCookies().keySet());
                 }
@@ -206,7 +211,7 @@ public class QRLoginServiceImpl implements QRLoginService {
                 
                 if (matcher.find()) {
                     String jsonString = matcher.group(1);
-                    log.debug("提取到的viewData: {}", jsonString.substring(0, Math.min(200, jsonString.length())));
+                    log.debug("提取到viewData，长度={}", jsonString.length());
                     
                     JsonObject viewData = gson.fromJson(jsonString, JsonObject.class);
                     JsonObject loginFormData = viewData.getAsJsonObject("loginFormData");
@@ -255,7 +260,7 @@ public class QRLoginServiceImpl implements QRLoginService {
                 }
                 
                 // 如果都失败了，保存HTML用于调试
-                log.error("无法提取登录参数，HTML内容前1000字符: {}", html.substring(0, Math.min(1000, html.length())));
+                log.error("无法提取登录参数，页面HTML长度={}", html.length());
                 
                 // 尝试直接查找所有可能的参数
                 Map<String, String> params = extractParamsFromHtml(html);
@@ -275,10 +280,19 @@ public class QRLoginServiceImpl implements QRLoginService {
     
     @Override
     public QRLoginResponse generateQRCode() {
+        return generateQRCode(null);
+    }
+
+    @Override
+    public QRLoginResponse generateQRCode(Long targetAccountId) {
         try {
+            if (targetAccountId != null && (targetAccountId <= 0 || accountMapper.selectById(targetAccountId) == null)) {
+                throw new IllegalArgumentException("目标账号不存在");
+            }
             // 创建新会话
             String sessionId = UUID.randomUUID().toString();
             QRLoginSession session = new QRLoginSession(sessionId);
+            session.setTargetAccountId(targetAccountId);
             
             // 1. 获取m_h5_tk
             getMh5tk(session);
@@ -299,7 +313,7 @@ public class QRLoginServiceImpl implements QRLoginService {
             try (Response response = httpClient.newCall(request).execute()) {
                 if (response.isSuccessful()) {
                     String responseBody = response.body().string();
-                    log.debug("获取二维码接口原始响应: {}", responseBody);
+                    log.debug("获取二维码接口响应已收到，长度={}", responseBody == null ? 0 : responseBody.length());
                     
                     JsonObject results = gson.fromJson(responseBody, JsonObject.class);
                     JsonObject content = results.getAsJsonObject("content");
@@ -357,7 +371,7 @@ public class QRLoginServiceImpl implements QRLoginService {
             Matcher matcher = pattern.matcher(html);
             if (matcher.find()) {
                 params.put(paramName, matcher.group(1));
-                log.debug("提取到参数 {}: {}", paramName, matcher.group(1));
+                log.debug("提取到参数 {}，值长度={}", paramName, matcher.group(1).length());
             }
         }
         
@@ -412,7 +426,11 @@ public class QRLoginServiceImpl implements QRLoginService {
                     
                     if ("CONFIRMED".equals(qrCodeStatus)) {
                         // 登录确认
-                        log.info("扫码登录成功: {}, UNB: {}", sessionId, session.getUnb());
+                        if ("success".equals(session.getStatus())) {
+                            log.info("扫码登录成功: sessionId={}", sessionId);
+                        } else {
+                            log.warn("扫码登录未完成: sessionId={}, status={}", sessionId, session.getStatus());
+                        }
                         break;
                     } else if ("NEW".equals(qrCodeStatus)) {
                         // 二维码未被扫描，继续轮询
@@ -443,7 +461,7 @@ public class QRLoginServiceImpl implements QRLoginService {
             }
             
             // 超时处理
-            if (session != null && !Arrays.asList("success", "expired", "cancelled", "verification_required").contains(session.getStatus())) {
+            if (session != null && !Arrays.asList("success", "expired", "cancelled", "verification_required", "unb_mismatch", "error").contains(session.getStatus())) {
                 session.setStatus("expired");
                 log.info("二维码监控超时，标记为过期: {}", sessionId);
             }
@@ -492,9 +510,9 @@ public class QRLoginServiceImpl implements QRLoginService {
                                 log.warn("   - 会话ID: {}", session.getSessionId());
                                 log.warn("   - 验证URL: {}", iframeUrl);
                             } else {
-                                // 登录成功，保存Cookie
+                                // Cookie获取完毕后先校验目标账号，再保存。
                                 log.info("🎉 扫码确认成功！开始保存账号信息...");
-                                session.setStatus("success");
+                                session.setStatus("processing");
                                 
                                 // 保存之前的 _m_h5_tk 和 _m_h5_tk_enc（如果存在）
                                 String existingMh5tk = session.getCookies().get("_m_h5_tk");
@@ -507,7 +525,7 @@ public class QRLoginServiceImpl implements QRLoginService {
                                         session.getCookies().put(parts[0], parts[1]);
                                         if ("unb".equals(parts[0])) {
                                             session.setUnb(parts[1]);
-                                            log.info("✅ 获取到UNB: {}", parts[1]);
+                                            log.info("✅ 获取到UNB，长度={}", parts[1].length());
                                         }
                                     }
                                 }
@@ -515,14 +533,27 @@ public class QRLoginServiceImpl implements QRLoginService {
                                 // 恢复之前获取的 _m_h5_tk（如果响应中没有新的）
                                 if (existingMh5tk != null && !session.getCookies().containsKey("_m_h5_tk")) {
                                     session.getCookies().put("_m_h5_tk", existingMh5tk);
-                                    log.info("✅ 恢复之前获取的_m_h5_tk: {}", existingMh5tk.substring(0, Math.min(20, existingMh5tk.length())));
+                                    log.info("✅ 已恢复之前获取的_m_h5_tk，长度={}", existingMh5tk.length());
                                 }
                                 if (existingMh5tkEnc != null && !session.getCookies().containsKey("_m_h5_tk_enc")) {
                                     session.getCookies().put("_m_h5_tk_enc", existingMh5tkEnc);
                                 }
                                 
-                                // 保存Cookie到数据库
-                                saveCookieToDatabase(session);
+                                if (session.getTargetAccountId() != null) {
+                                    XianyuAccount target = accountMapper.selectById(session.getTargetAccountId());
+                                    if (target == null) {
+                                        session.setStatus("error");
+                                        session.setErrorMessage("目标账号不存在");
+                                    } else if (target.getUnb() != null && !target.getUnb().isBlank()
+                                            && !target.getUnb().equals(session.getUnb())) {
+                                        session.setStatus("unb_mismatch");
+                                        session.setErrorMessage("扫码账号与当前选中账号不一致（UNB 不匹配），请重新扫码");
+                                    } else {
+                                        saveCookieToDatabase(session);
+                                    }
+                                } else {
+                                    saveCookieToDatabase(session);
+                                }
                             }
                         }
                         
@@ -555,6 +586,7 @@ public class QRLoginServiceImpl implements QRLoginService {
         String frontendStatus = convertToFrontendStatus(session.getStatus());
         response.setStatus(frontendStatus);
         response.setSessionId(sessionId);
+        response.setAccountId(session.getAccountId());
         
         // 根据状态设置详细的消息
         switch (session.getStatus()) {
@@ -564,13 +596,24 @@ public class QRLoginServiceImpl implements QRLoginService {
             case "scanned":
                 response.setMessage("已扫码，等待确认...");
                 break;
+            case "processing":
+                response.setMessage("登录确认成功，正在安全保存账号信息...");
+                break;
             case "success":
-                response.setMessage("登录成功！账号已添加");
+                response.setMessage(session.getTargetAccountId() == null ? "登录成功！账号已添加" : "Cookie更新成功");
                 // 如果登录成功，返回Cookie信息
                 if (!session.getCookies().isEmpty() && session.getUnb() != null) {
                     response.setCookies(CookieUtils.formatCookies(session.getCookies()));
                     response.setUnb(session.getUnb());
                 }
+                break;
+            case "unb_mismatch":
+                response.setMessage(session.getErrorMessage() == null
+                        ? "扫码账号与当前选中账号不一致（UNB 不匹配），请重新扫码"
+                        : session.getErrorMessage());
+                break;
+            case "error":
+                response.setMessage(session.getErrorMessage() == null ? "扫码登录保存失败" : session.getErrorMessage());
                 break;
             case "expired":
                 response.setMessage("二维码已过期，请重新生成");
@@ -607,6 +650,8 @@ public class QRLoginServiceImpl implements QRLoginService {
             case "expired":
             case "cancelled":
             case "verification_required":
+            case "unb_mismatch":
+            case "error":
                 return backendStatus;
             default:
                 return "pending";
@@ -661,7 +706,7 @@ public class QRLoginServiceImpl implements QRLoginService {
             if (mH5Tk == null || mH5Tk.isEmpty()) {
                 log.warn("⚠️ Cookie中缺少_m_h5_tk字段！这可能导致后续API调用失败");
             } else {
-                log.info("✅ _m_h5_tk已包含: {}", mH5Tk.substring(0, Math.min(20, mH5Tk.length())));
+                log.info("✅ _m_h5_tk已包含，长度={}", mH5Tk.length());
             }
             
             // 格式化Cookie字符串
@@ -672,9 +717,17 @@ public class QRLoginServiceImpl implements QRLoginService {
             String accountNote = "账号_" + unb.substring(0, Math.min(8, unb.length()));
             
             // 保存到数据库（包含 m_h5_tk）
-            Long accountId = accountService.saveAccountAndCookie(accountNote, unb, cookieText, mH5Tk);
+            Long accountId;
+            if (session.getTargetAccountId() != null) {
+                accountId = session.getTargetAccountId();
+                accountService.updateAccountCookie(accountId, unb, cookieText);
+            } else {
+                accountId = accountService.saveAccountAndCookie(accountNote, unb, cookieText, mH5Tk);
+            }
             
             if (accountId != null && accountId > 0) {
+                session.setAccountId(accountId);
+                session.setStatus("success");
                 log.info("✅ 扫码登录成功！Cookie已保存到数据库");
                 log.info("   - 会话ID: {}", session.getSessionId());
                 log.info("   - 账号ID: {}", accountId);
@@ -689,6 +742,7 @@ public class QRLoginServiceImpl implements QRLoginService {
             
         } catch (Exception e) {
             log.error("❌ 保存Cookie到数据库失败: sessionId={}", session.getSessionId(), e);
+            session.setErrorMessage(e.getMessage());
             session.setStatus("error");
         }
     }

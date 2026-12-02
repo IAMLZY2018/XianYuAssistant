@@ -14,8 +14,11 @@ import com.feijimiao.xianyuassistant.mapper.XianyuGoodsConfigMapper;
 import com.feijimiao.xianyuassistant.mapper.XianyuGoodsInfoMapper;
 import com.feijimiao.xianyuassistant.mapper.XianyuChatMessageMapper;
 import com.feijimiao.xianyuassistant.service.AIService;
+import com.feijimiao.xianyuassistant.service.AccountMtopPacer;
+import com.feijimiao.xianyuassistant.service.AccountRiskGuardService;
 import com.feijimiao.xianyuassistant.service.AutoReplyService;
 import com.feijimiao.xianyuassistant.service.WebSocketService;
+import com.feijimiao.xianyuassistant.enums.WsSendStatus;
 import com.feijimiao.xianyuassistant.service.bo.RAGReplyResult;
 import com.feijimiao.xianyuassistant.service.reply.ReplyStrategy;
 import com.feijimiao.xianyuassistant.service.reply.ReplyStrategyResolver;
@@ -26,6 +29,7 @@ import org.springframework.stereotype.Service;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.ThreadLocalRandom;
 
 @Slf4j
 @Service
@@ -45,6 +49,12 @@ public class AutoReplyServiceImpl implements AutoReplyService {
     
     @Autowired
     private WebSocketService webSocketService;
+
+    @Autowired
+    private AccountRiskGuardService accountRiskGuardService;
+
+    @Autowired
+    private AccountMtopPacer accountMtopPacer;
     
     @Autowired(required = false)
     private AIService aiService;
@@ -92,6 +102,17 @@ public class AutoReplyServiceImpl implements AutoReplyService {
         
         log.info("【账号{}】开始执行自动回复: xyGoodsId={}, sId={}, 触发消息数={}, buyerMessage={}", 
                 accountId, xyGoodsId, sId, messageList.size(), buyerMessage);
+
+        if (!accountRiskGuardService.isOperationAllowed(accountId, "WS_SEND")) {
+            log.info("【账号{}】账号风控状态禁止自动回复，跳过策略调用: sId={}", accountId, sId);
+            return;
+        }
+        if (!webSocketService.isConnected(accountId)) {
+            log.info("【账号{}】WebSocket 未连接，跳过自动回复策略调用: sId={}", accountId, sId);
+            return;
+        }
+
+        Long recordIdForFailure = null;
         
         try {
             // 1. 检查是否有任何回复开关开启
@@ -159,6 +180,7 @@ public class AutoReplyServiceImpl implements AutoReplyService {
                 log.error("【账号{}】创建回复记录失败", accountId);
                 return;
             }
+            recordIdForFailure = record.getId();
             
             // 6. 执行回复策略
             ReplyStrategy.ReplyResult replyResult = strategy.execute(messageList);
@@ -191,7 +213,9 @@ public class AutoReplyServiceImpl implements AutoReplyService {
                 }
                 
                 XianyuGoodsInfo goodsInfoForContext = goodsInfoMapper.selectOne(
-                    new LambdaQueryWrapper<XianyuGoodsInfo>().eq(XianyuGoodsInfo::getXyGoodId, xyGoodsId)
+                    new LambdaQueryWrapper<XianyuGoodsInfo>()
+                            .eq(XianyuGoodsInfo::getXianyuAccountId, accountId)
+                            .eq(XianyuGoodsInfo::getXyGoodId, xyGoodsId)
                 );
                 if (goodsInfoForContext != null && goodsInfoForContext.getDetailInfo() != null && !goodsInfoForContext.getDetailInfo().isEmpty()) {
                     triggerContext.setGoodsDetail(goodsInfoForContext.getDetailInfo());
@@ -210,29 +234,39 @@ public class AutoReplyServiceImpl implements AutoReplyService {
             
             // 8. 发送回复消息
             boolean sendSuccess = false;
+            boolean allSegmentsSent = true;
             String cid = sId.replace("@goofish", "");
             String toId = cid;
             
             for (ReplyStrategy.ReplyResult.ReplyItem item : replyResult.getItems()) {
                 if (item.getImageUrl() != null && !item.getImageUrl().isEmpty()) {
-                    boolean imageSent = webSocketService.sendImageMessageWithResult(accountId, cid, toId, item.getImageUrl(), 0, 0);
-                    if (!imageSent) {
-                        log.warn("【账号{}】发送回复图片失败: {}", accountId, item.getImageUrl());
-                    } else {
-                        sendSuccess = true;
-                        sentMessageSaveService.saveAiImageReply(accountId, cid, toId, item.getImageUrl(), xyGoodsId);
+                    delayBetweenReplySegments(sendSuccess);
+                    accountMtopPacer.acquireSlotAndWait(String.valueOf(accountId), AccountMtopPacer.PacingTier.WS_SEND);
+                    WsSendStatus imageStatus = webSocketService.sendImageMessageAwaitAck(accountId, cid, toId,
+                            item.getImageUrl(), 0, 0);
+                    if (imageStatus != WsSendStatus.ACK_OK) {
+                        log.warn("【账号{}】发送回复图片未获得成功 ACK，状态={}", accountId, imageStatus);
+                        allSegmentsSent = false;
+                        break;
                     }
+                    sendSuccess = true;
+                    sentMessageSaveService.saveAiImageReply(accountId, cid, toId, item.getImageUrl(), xyGoodsId);
                 }
                 if (item.getTextContent() != null && !item.getTextContent().trim().isEmpty()) {
-                    boolean textSent = webSocketService.sendMessage(accountId, cid, toId, item.getTextContent());
-                    if (textSent) {
-                        sendSuccess = true;
+                    delayBetweenReplySegments(sendSuccess);
+                    accountMtopPacer.acquireSlotAndWait(String.valueOf(accountId), AccountMtopPacer.PacingTier.WS_SEND);
+                    WsSendStatus textStatus = webSocketService.sendMessageAwaitAck(accountId, cid, toId, item.getTextContent());
+                    if (textStatus != WsSendStatus.ACK_OK) {
+                        log.warn("【账号{}】发送回复文本未获得成功 ACK，状态={}", accountId, textStatus);
+                        allSegmentsSent = false;
+                        break;
                     }
+                    sendSuccess = true;
                 }
             }
             
             // 9. 更新记录状态
-            if (sendSuccess) {
+            if (sendSuccess && allSegmentsSent) {
                 log.info("【账号{}】自动回复成功: xyGoodsId={}, sId={}", accountId, xyGoodsId, sId);
                 updateRecordState(record.getId(), 1, allReplyText);
                 
@@ -246,6 +280,21 @@ public class AutoReplyServiceImpl implements AutoReplyService {
             
         } catch (Exception e) {
             log.error("【账号{}】执行自动回复异常: xyGoodsId={}, sId={}", accountId, xyGoodsId, sId, e);
+            if (recordIdForFailure != null) {
+                updateRecordState(recordIdForFailure, -1, null);
+            }
+        }
+    }
+
+    private void delayBetweenReplySegments(boolean alreadySent) {
+        if (!alreadySent) {
+            return;
+        }
+        try {
+            Thread.sleep(ThreadLocalRandom.current().nextLong(400, 901));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("自动回复分段等待被中断", e);
         }
     }
     

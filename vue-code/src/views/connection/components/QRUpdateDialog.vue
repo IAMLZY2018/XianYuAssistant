@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
-import { generateQRCode, getQRCodeStatus, getQRCodeCookies } from '@/api/qrlogin'
-import { updateCookie, updateToken, startConnection } from '@/api/websocket'
+import { generateQRCode, getQRCodeStatus } from '@/api/qrlogin'
+import { startConnection } from '@/api/websocket'
 import { showSuccess, showError } from '@/utils'
 import type { QRLoginSession } from '@/types'
 
@@ -34,7 +34,7 @@ watch(() => props.modelValue, (newVal) => {
 
 const generateQR = async () => {
   try {
-    const response = await generateQRCode()
+    const response = await generateQRCode(props.accountId)
     if (response.code === 0 || response.code === 200) {
       qrCodeUrl.value = response.data?.qrCodeUrl || ''
       sessionId.value = response.data?.sessionId || ''
@@ -43,7 +43,7 @@ const generateQR = async () => {
       throw new Error(response.msg || '生成二维码失败')
     }
   } catch (error: any) {
-    console.error('生成二维码失败:', error)
+    console.error('生成二维码失败:', error?.message || '请求失败')
     showError('生成二维码失败')
   }
 }
@@ -69,8 +69,19 @@ const startPolling = () => {
             statusText.value = '已扫码，等待确认...'
             break
           case 'confirmed':
-            statusText.value = '登录成功！正在更新Cookie和Token...'
+            stopPolling()
+            statusText.value = '登录成功！正在启动连接...'
             await handleLoginSuccess()
+            break
+          case 'unb_mismatch':
+            stopPolling()
+            statusText.value = data?.message || '您扫码的闲鱼账号与当前选中账号不一致，请使用对应账号重新扫码'
+            showError(statusText.value)
+            break
+          case 'error':
+            stopPolling()
+            statusText.value = data?.message || '扫码登录失败，请重新扫码'
+            showError(statusText.value)
             break
           case 'expired':
             statusText.value = '二维码已过期'
@@ -78,8 +89,8 @@ const startPolling = () => {
             break
         }
       }
-    } catch (error) {
-      console.error('检查登录状态失败:', error)
+    } catch (error: any) {
+      console.error('检查登录状态失败:', error?.message || '请求失败')
     }
   }, 2000)
 }
@@ -93,56 +104,25 @@ const stopPolling = () => {
 
 const handleLoginSuccess = async () => {
   try {
-    // 1. 获取Cookie
-    const cookieRes = await getQRCodeCookies(sessionId.value)
-    if (cookieRes.code !== 0 && cookieRes.code !== 200) {
-      showError(cookieRes.msg || '获取Cookie失败')
-      handleClose()
-      return
-    }
-
-    // 2. 直接使用返回的Cookie字符串和UNB
-    const cookieText = cookieRes.data?.cookies || ''
-    const unb = cookieRes.data?.unb || ''
-
-    if (!cookieText) {
-      showError('Cookie为空，请重试')
-      handleClose()
-      return
-    }
-
-    // 3. 更新Cookie
-    const cookieUpdateRes = await updateCookie({
-      xianyuAccountId: props.accountId,
-      cookieText: cookieText
-    })
-
-    if (cookieUpdateRes.code !== 0 && cookieUpdateRes.code !== 200) {
-      showError(cookieUpdateRes.msg || '更新Cookie失败')
-      handleClose()
-      return
-    }
-
-    // 4. 自动启动连接
+    // 后端在 confirmed 前已按目标账号校验 UNB 并安全保存 Cookie。
     statusText.value = 'Cookie更新成功，正在启动连接...'
     try {
       const startRes = await startConnection(props.accountId)
       if (startRes.code === 0 || startRes.code === 200) {
-        showSuccess('Cookie更新成功，连接已启动')
+        showSuccess('Cookie 已安全更新，连接已启动')
       } else {
-        showSuccess('Cookie更新成功，请手动启动连接')
+        showSuccess('Cookie 已安全更新，请手动启动连接')
       }
-    } catch (startError) {
-      showSuccess('Cookie更新成功，请手动启动连接')
+    } catch {
+      showSuccess('Cookie 已安全更新，请手动启动连接')
     }
 
     emit('success')
     handleClose()
 
   } catch (error: any) {
-    console.error('更新失败:', error)
-    showError(error.message || '更新失败')
-    handleClose()
+    console.error('扫码更新后的连接启动失败:', error?.message || '请求失败')
+    showError(error.message || '连接启动失败')
   }
 }
 

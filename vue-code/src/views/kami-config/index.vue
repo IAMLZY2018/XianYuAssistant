@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, watch, inject, defineComponent, h } from 'vue'
+import { useRoute } from 'vue-router'
+import { storeToRefs } from 'pinia'
 import { toast } from '@/utils/toast'
 import { showConfirm } from '@/utils/confirm'
 import '@/styles/header-selectors.css'
@@ -16,12 +18,18 @@ import {
   type KamiConfig,
   type KamiItem
 } from '@/api/kami-config'
-import { getAccountList } from '@/api/account'
-import type { Account } from '@/types'
+import { useAccountStore } from '@/stores/account'
 import IconChevronDown from '@/components/icons/IconChevronDown.vue'
 
-const accounts = ref<Account[]>([])
-const selectedAccountId = ref<number | null>(null)
+const route = useRoute()
+const accountStore = useAccountStore()
+const { accounts, currentAccountId } = storeToRefs(accountStore)
+const selectedAccountId = computed({
+  get: () => currentAccountId.value,
+  set: (id: number | null) => accountStore.setCurrentAccountId(id)
+})
+let configRequestSeq = 0
+let itemRequestSeq = 0
 const kamiConfigs = ref<KamiConfig[]>([])
 const configLoading = ref(false)
 
@@ -77,6 +85,7 @@ const HeaderSelectors = defineComponent({
           onChange: (e: Event) => {
             const val = (e.target as HTMLSelectElement).value
             selectedAccountId.value = val ? parseInt(val) : null
+            handleAccountChange()
           }
         }, [
           h('option', { value: '', disabled: true, selected: !selectedAccountId.value }, '账号'),
@@ -99,23 +108,34 @@ const selectedConfig = computed(() => {
 
 const loadAccounts = async () => {
   try {
-    const res = await getAccountList()
-    if (res.code === 200 && res.data) {
-      accounts.value = res.data.accounts || []
-      if (accounts.value.length > 0 && !selectedAccountId.value) {
-        selectedAccountId.value = accounts.value[0]!.id
-      }
+    await accountStore.fetchAccounts()
+    const queryValue = Array.isArray(route.query.accountId) ? route.query.accountId[0] : route.query.accountId
+    const queryId = queryValue ? Number(queryValue) : null
+    if (queryId && accounts.value.some(account => Number(account.id) === queryId)) {
+      accountStore.setCurrentAccountId(queryId)
+    } else {
+      accountStore.ensureValidSelection()
     }
+    if (selectedAccountId.value) await loadKamiConfigs()
+    else clearAccountData()
   } catch (e) {
     console.error('加载账号失败', e)
   }
 }
 
 const loadKamiConfigs = async () => {
-  if (!selectedAccountId.value) return
+  if (!selectedAccountId.value) {
+    configRequestSeq++
+    kamiConfigs.value = []
+    configLoading.value = false
+    return
+  }
+  const accountId = selectedAccountId.value
+  const requestSeq = ++configRequestSeq
   configLoading.value = true
   try {
-    const res = await getKamiConfigsByAccountId(selectedAccountId.value)
+    const res = await getKamiConfigsByAccountId(accountId)
+    if (requestSeq !== configRequestSeq || accountId !== selectedAccountId.value) return
     if (res.code === 200) {
       kamiConfigs.value = res.data || []
       if (kamiConfigs.value.length > 0 && !selectedConfigId.value && !isMobile.value) {
@@ -127,35 +147,68 @@ const loadKamiConfigs = async () => {
       }
     }
   } catch (e) {
-    console.error('加载卡密配置失败', e)
+    if (requestSeq === configRequestSeq && accountId === selectedAccountId.value) {
+      console.error('加载卡密配置失败', e)
+      kamiConfigs.value = []
+    }
   } finally {
-    configLoading.value = false
+    if (requestSeq === configRequestSeq) configLoading.value = false
   }
 }
 
 const loadKamiItems = async () => {
-  if (!selectedConfigId.value) return
+  if (!selectedConfigId.value || !selectedAccountId.value) {
+    itemRequestSeq++
+    kamiItems.value = []
+    itemsLoading.value = false
+    return
+  }
+  const accountId = selectedAccountId.value
+  const configId = selectedConfigId.value
+  const requestSeq = ++itemRequestSeq
   itemsLoading.value = true
   try {
     const res = await queryKamiItems({
-      kamiConfigId: selectedConfigId.value,
+      xianyuAccountId: accountId,
+      kamiConfigId: configId,
       status: filterStatus.value,
       keyword: filterKeyword.value || undefined
     })
+    if (requestSeq !== itemRequestSeq || accountId !== selectedAccountId.value
+        || configId !== selectedConfigId.value) return
     if (res.code === 200) {
       kamiItems.value = res.data || []
     }
   } catch (e) {
-    console.error('加载卡密列表失败', e)
+    if (requestSeq === itemRequestSeq && accountId === selectedAccountId.value
+        && configId === selectedConfigId.value) {
+      console.error('加载卡密列表失败', e)
+      kamiItems.value = []
+    }
   } finally {
-    itemsLoading.value = false
+    if (requestSeq === itemRequestSeq) itemsLoading.value = false
   }
 }
 
 const handleAccountChange = () => {
+  accountStore.setCurrentAccountId(selectedAccountId.value)
+  configRequestSeq++
+  itemRequestSeq++
   selectedConfigId.value = null
+  kamiConfigs.value = []
   kamiItems.value = []
-  loadKamiConfigs()
+  if (selectedAccountId.value) loadKamiConfigs()
+  else clearAccountData()
+}
+
+const clearAccountData = () => {
+  configRequestSeq++
+  itemRequestSeq++
+  kamiConfigs.value = []
+  kamiItems.value = []
+  selectedConfigId.value = null
+  configLoading.value = false
+  itemsLoading.value = false
 }
 
 const selectConfig = (config: KamiConfig) => {
@@ -201,7 +254,8 @@ const handleDeleteConfig = async (config: KamiConfig) => {
       `确定删除卡密配置「${config.aliasName || config.id}」及其所有卡密？`,
       '删除确认'
     )
-    const res = await deleteKamiConfig(config.id)
+    if (!selectedAccountId.value) return
+    const res = await deleteKamiConfig(config.id, selectedAccountId.value)
     if (res.code === 200) {
       toast.success('删除成功')
       if (selectedConfigId.value === config.id) {
@@ -223,6 +277,7 @@ const handleAddKami = async () => {
   addLoading.value = true
   try {
     const res = await addKamiItem({
+      xianyuAccountId: selectedAccountId.value!,
       kamiConfigId: selectedConfigId.value!,
       kamiContent: addContent.value.trim()
     })
@@ -250,6 +305,7 @@ const handleBatchImport = async () => {
   importLoading.value = true
   try {
     const res = await batchImportKamiItems({
+      xianyuAccountId: selectedAccountId.value!,
       kamiConfigId: selectedConfigId.value!,
       kamiContents: importContent.value
     })
@@ -272,7 +328,8 @@ const handleBatchImport = async () => {
 const handleDeleteItem = async (item: KamiItem) => {
   try {
     await showConfirm('确定删除该卡密？', '删除确认')
-    const res = await deleteKamiItem(item.id)
+    if (!selectedAccountId.value) return
+    const res = await deleteKamiItem(item.id, selectedAccountId.value)
     if (res.code === 200) {
       toast.success('删除成功')
       loadKamiItems()
@@ -286,7 +343,8 @@ const handleDeleteItem = async (item: KamiItem) => {
 const handleResetItem = async (item: KamiItem) => {
   try {
     await showConfirm('确定重置该卡密为未使用状态？', '重置确认')
-    const res = await resetKamiItem(item.id)
+    if (!selectedAccountId.value) return
+    const res = await resetKamiItem(item.id, selectedAccountId.value)
     if (res.code === 200) {
       toast.success('重置成功')
       loadKamiItems()
@@ -353,6 +411,7 @@ const handleExport = async () => {
 
   try {
     const res = await exportKamiItems({
+      xianyuAccountId: selectedAccountId.value!,
       kamiConfigId: selectedConfigId.value,
       includeUnused: exportStatus.value.unused,
       includeUsed: exportStatus.value.used
@@ -385,14 +444,6 @@ const handleExport = async () => {
     toast.error('导出失败')
   }
 }
-
-watch(selectedAccountId, () => {
-  if (selectedAccountId.value) {
-    selectedConfigId.value = null
-    kamiItems.value = []
-    loadKamiConfigs()
-  }
-})
 
 onMounted(async () => {
   checkScreenSize()

@@ -1,7 +1,7 @@
 import { ref, computed, onMounted, onUnmounted, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { getAccountList } from '@/api/account'
-import { getGoodsList, updateAutoDeliveryStatus, updateAutoConfirmShipment } from '@/api/goods'
+import { storeToRefs } from 'pinia'
+import { getGoodsList, updateAutoDeliveryStatus, updateAutoConfirmShipment, updateAutoBargainFreeShipping } from '@/api/goods'
 import {
   getAutoDeliveryConfig,
   saveOrUpdateAutoDeliveryConfig,
@@ -28,8 +28,8 @@ import {
   getKamiConfigsByAccountId,
   type KamiConfig
 } from '@/api/kami-config'
-import type { Account } from '@/types'
 import type { GoodsItemWithConfig } from '@/api/goods'
+import { useAccountStore } from '@/stores/account'
 
 const copyToClipboard = (text: string) => {
   navigator.clipboard.writeText(text).then(() => {
@@ -48,17 +48,23 @@ const copyToClipboard = (text: string) => {
 export function useAutoDelivery() {
   const route = useRoute()
   const router = useRouter()
+  const accountStore = useAccountStore()
+  const { accounts, currentAccountId } = storeToRefs(accountStore)
 
   const gotoConnection = () => router.push('/connection')
   ;(window as any).__gotoConnection = gotoConnection
 
   const loading = ref(false)
   const saving = ref(false)
-  const accounts = ref<Account[]>([])
-  const selectedAccountId = ref<number | null>(null)
+  const selectedAccountId = computed({
+    get: () => currentAccountId.value,
+    set: (id: number | null) => accountStore.setCurrentAccountId(id)
+  })
+  let requestSeq = 0
   const goodsList = ref<GoodsItemWithConfig[]>([])
   const selectedGoods = ref<GoodsItemWithConfig | null>(null)
   const currentConfig = ref<AutoDeliveryConfig | null>(null)
+  const baseConfig = ref<AutoDeliveryConfig | null>(null)
 
   const skuList = ref<GoodsSku[]>([])
   const selectedSkuId = ref<string | null>(null)
@@ -79,7 +85,8 @@ export function useAutoDelivery() {
     kamiConfigIds: '',
     kamiDeliveryTemplate: '',
     autoDeliveryImageUrl: '',
-    autoConfirmShipment: 0
+    autoConfirmShipment: 0,
+    autoBargainFreeShipping: 0
   })
 
   const kamiConfigOptions = ref<KamiConfig[]>([])
@@ -178,25 +185,16 @@ export function useAutoDelivery() {
 
   const loadAccounts = async () => {
     try {
-      const response = await getAccountList()
-      if (response.code === 0 || response.code === 200) {
-        accounts.value = response.data?.accounts || []
-
-        const accountIdFromQuery = route.query.accountId
-        if (accountIdFromQuery) {
-          const accountId = parseInt(accountIdFromQuery as string)
-          if (accounts.value.some(acc => acc.id === accountId)) {
-            selectedAccountId.value = accountId
-            await loadGoods()
-            return
-          }
-        }
-
-        if (accounts.value.length > 0 && !selectedAccountId.value) {
-          selectedAccountId.value = accounts.value[0]?.id || null
-          await loadGoods()
-        }
+      await accountStore.fetchAccounts()
+      const queryValue = Array.isArray(route.query.accountId) ? route.query.accountId[0] : route.query.accountId
+      const queryId = queryValue ? Number(queryValue) : null
+      if (queryId && accounts.value.some(account => Number(account.id) === queryId)) {
+        accountStore.setCurrentAccountId(queryId)
+      } else {
+        accountStore.ensureValidSelection()
       }
+      if (selectedAccountId.value) await loadGoods()
+      else clearAccountData()
     } catch (error: any) {
       console.error('加载账号列表失败:', error)
     }
@@ -204,20 +202,24 @@ export function useAutoDelivery() {
 
   const loadGoods = async () => {
     if (!selectedAccountId.value) {
-      showInfo('请先选择账号')
+      requestSeq++
+      clearAccountData()
       return
     }
 
+    const accountId = selectedAccountId.value
+    const currentRequestSeq = requestSeq
     goodsLoading.value = true
     try {
       const params = {
-        xianyuAccountId: selectedAccountId.value,
+        xianyuAccountId: accountId,
         onlyOnSale: onlyOnSale.value,
         pageNum: goodsCurrentPage.value,
         pageSize: 20
       }
 
       const response = await getGoodsList(params)
+      if (currentRequestSeq !== requestSeq || accountId !== selectedAccountId.value) return
       if (response.code === 0 || response.code === 200) {
         if (goodsCurrentPage.value === 1) {
           goodsList.value = response.data?.itemsWithConfig || []
@@ -245,9 +247,12 @@ export function useAutoDelivery() {
       }
     } catch (error: any) {
       console.error('加载商品列表失败:', error)
-      goodsList.value = []
+      if (currentRequestSeq === requestSeq && accountId === selectedAccountId.value) {
+        goodsList.value = []
+        goodsTotal.value = 0
+      }
     } finally {
-      goodsLoading.value = false
+      if (currentRequestSeq === requestSeq) goodsLoading.value = false
     }
   }
 
@@ -274,10 +279,46 @@ export function useAutoDelivery() {
   }
 
   const handleAccountChange = () => {
+    requestSeq++
     selectedGoods.value = null
     currentConfig.value = null
     goodsCurrentPage.value = 1
+    goodsList.value = []
+    goodsTotal.value = 0
+    skuList.value = []
+    skuConfigs.value = new Map()
+    deliveryRecords.value = []
+    recordsTotal.value = 0
+    kamiConfigOptions.value = []
+    configForm.value = {
+      deliveryMode: 1,
+      autoDeliveryContent: '',
+      kamiConfigIds: '',
+      kamiDeliveryTemplate: '',
+      autoDeliveryImageUrl: '',
+      autoConfirmShipment: 0,
+      autoBargainFreeShipping: 0
+    }
+    if (!selectedAccountId.value) {
+      clearAccountData()
+      return
+    }
     loadGoods()
+  }
+
+  const clearAccountData = () => {
+    requestSeq++
+    goodsList.value = []
+    goodsTotal.value = 0
+    goodsLoading.value = false
+    selectedGoods.value = null
+    currentConfig.value = null
+    skuList.value = []
+    skuConfigs.value = new Map()
+    deliveryRecords.value = []
+    recordsTotal.value = 0
+    recordsLoading.value = false
+    kamiConfigOptions.value = []
   }
 
   const loadSkuList = async () => {
@@ -285,8 +326,12 @@ export function useAutoDelivery() {
       skuList.value = []
       return
     }
+    const requestSeqAtStart = requestSeq
+    const goodsId = selectedGoods.value.item.xyGoodId
     try {
-      const res = await getGoodsSkuList(selectedGoods.value.item.xyGoodId)
+      if (!selectedAccountId.value) return
+      const res = await getGoodsSkuList(selectedAccountId.value, goodsId)
+      if (requestSeqAtStart !== requestSeq || selectedGoods.value?.item.xyGoodId !== goodsId) return
       if (res.code === 200 || res.code === 0) {
         skuList.value = (res.data || []).sort((a, b) => {
           if (a.propertySortOrder !== b.propertySortOrder) return (a.propertySortOrder ?? 0) - (b.propertySortOrder ?? 0)
@@ -305,11 +350,16 @@ export function useAutoDelivery() {
       skuConfigs.value = new Map()
       return
     }
+    const requestSeqAtStart = requestSeq
+    const accountId = selectedAccountId.value
+    const goodsId = selectedGoods.value.item.xyGoodId
     try {
       const res = await getAutoDeliveryConfigsByGoodsId({
-        xianyuAccountId: selectedAccountId.value,
-        xyGoodsId: selectedGoods.value.item.xyGoodId
+        xianyuAccountId: accountId,
+        xyGoodsId: goodsId
       })
+      if (requestSeqAtStart !== requestSeq || accountId !== selectedAccountId.value
+          || selectedGoods.value?.item.xyGoodId !== goodsId) return
       if (res.code === 200 || res.code === 0) {
         const configs = res.data || []
         const map = new Map<string, AutoDeliveryConfig>()
@@ -327,10 +377,14 @@ export function useAutoDelivery() {
   }
 
   const selectGoods = async (goods: GoodsItemWithConfig) => {
+    const accountId = selectedAccountId.value
+    const requestSeqAtStart = requestSeq
     selectedGoods.value = goods
     recordsPageNum.value = 1
 
     await loadSkuList()
+    if (requestSeqAtStart !== requestSeq || accountId !== selectedAccountId.value
+        || selectedGoods.value?.item.xyGoodId !== goods.item.xyGoodId) return
 
     if (skuList.value.length > 1) {
       selectedSkuId.value = skuList.value[0]?.skuId || null
@@ -341,7 +395,11 @@ export function useAutoDelivery() {
     }
 
     await loadConfig()
+    if (requestSeqAtStart !== requestSeq || accountId !== selectedAccountId.value
+        || selectedGoods.value?.item.xyGoodId !== goods.item.xyGoodId) return
     await loadDeliveryRecords()
+    if (requestSeqAtStart !== requestSeq || accountId !== selectedAccountId.value
+        || selectedGoods.value?.item.xyGoodId !== goods.item.xyGoodId) return
     await loadKamiConfigOptions()
 
     if (isMobile.value) { mobileView.value = 'config' }
@@ -353,8 +411,11 @@ export function useAutoDelivery() {
 
   const loadKamiConfigOptions = async () => {
     if (!selectedAccountId.value) return
+    const requestSeqAtStart = requestSeq
+    const accountId = selectedAccountId.value
     try {
-      const res = await getKamiConfigsByAccountId(selectedAccountId.value)
+      const res = await getKamiConfigsByAccountId(accountId)
+      if (requestSeqAtStart !== requestSeq || accountId !== selectedAccountId.value) return
       if (res.code === 200) {
         kamiConfigOptions.value = res.data || []
       }
@@ -364,18 +425,29 @@ export function useAutoDelivery() {
   const loadConfig = async () => {
     if (!selectedGoods.value || !selectedAccountId.value) return
 
+    const requestSeqAtStart = requestSeq
+    const accountId = selectedAccountId.value
+    const goodsId = selectedGoods.value.item.xyGoodId
     try {
+      baseConfig.value = null
       const baseReq: GetAutoDeliveryConfigReq = {
-        xianyuAccountId: selectedAccountId.value,
-        xyGoodsId: selectedGoods.value.item.xyGoodId,
+        xianyuAccountId: accountId,
+        xyGoodsId: goodsId,
         skuId: null
       }
       const baseResponse = await getAutoDeliveryConfig(baseReq)
+      if (requestSeqAtStart !== requestSeq || accountId !== selectedAccountId.value
+          || selectedGoods.value?.item.xyGoodId !== goodsId) return
+      let allowSkuToggleFallback = selectedSkuId.value != null
       if (baseResponse.code === 0 || baseResponse.code === 200) {
         if (baseResponse.data) {
+          baseConfig.value = baseResponse.data
+          allowSkuToggleFallback = false
           configForm.value.autoConfirmShipment = baseResponse.data.autoConfirmShipment || 0
+          configForm.value.autoBargainFreeShipping = baseResponse.data.autoBargainFreeShipping || 0
         } else {
           configForm.value.autoConfirmShipment = 0
+          configForm.value.autoBargainFreeShipping = 0
         }
       }
 
@@ -394,8 +466,13 @@ export function useAutoDelivery() {
           configForm.value.kamiConfigIds = response.data.kamiConfigIds || ''
           configForm.value.kamiDeliveryTemplate = response.data.kamiDeliveryTemplate || ''
           configForm.value.autoDeliveryImageUrl = response.data.autoDeliveryImageUrl || ''
-          if (response.data.autoConfirmShipment != null) {
+          if ((selectedSkuId.value == null || allowSkuToggleFallback)
+              && response.data.autoConfirmShipment != null) {
             configForm.value.autoConfirmShipment = response.data.autoConfirmShipment
+          }
+          if ((selectedSkuId.value == null || allowSkuToggleFallback)
+              && response.data.autoBargainFreeShipping != null) {
+            configForm.value.autoBargainFreeShipping = response.data.autoBargainFreeShipping
           }
         } else {
           configForm.value.deliveryMode = 1
@@ -433,6 +510,12 @@ export function useAutoDelivery() {
       const skuName = selectedSkuId.value
         ? (skuList.value.find(s => s.skuId === selectedSkuId.value)?.valueText || '')
         : ''
+      const autoConfirmShipment = selectedSkuId.value != null
+        ? (baseConfig.value?.autoConfirmShipment ?? configForm.value.autoConfirmShipment)
+        : configForm.value.autoConfirmShipment
+      const autoBargainFreeShipping = selectedSkuId.value != null
+        ? (baseConfig.value?.autoBargainFreeShipping ?? configForm.value.autoBargainFreeShipping)
+        : configForm.value.autoBargainFreeShipping
 
       const req: SaveAutoDeliveryConfigReq = {
         xianyuAccountId: selectedAccountId.value,
@@ -445,7 +528,8 @@ export function useAutoDelivery() {
         kamiConfigIds: configForm.value.kamiConfigIds,
         kamiDeliveryTemplate: configForm.value.kamiDeliveryTemplate.trim(),
         autoDeliveryImageUrl: configForm.value.autoDeliveryImageUrl.trim(),
-        autoConfirmShipment: configForm.value.autoConfirmShipment
+        autoConfirmShipment,
+        autoBargainFreeShipping
       }
 
       const response = await saveOrUpdateAutoDeliveryConfig(req)
@@ -514,12 +598,43 @@ export function useAutoDelivery() {
       if (response.code === 0 || response.code === 200) {
         showSuccess(`自动确认发货${value ? '开启' : '关闭'}成功`)
         configForm.value.autoConfirmShipment = value ? 1 : 0
+        if (baseConfig.value) {
+          baseConfig.value.autoConfirmShipment = value ? 1 : 0
+        }
       } else {
         throw new Error(response.msg || '操作失败')
       }
     } catch (error: any) {
       console.error('操作失败:', error)
       configForm.value.autoConfirmShipment = value ? 0 : 1
+    }
+  }
+
+  const toggleAutoBargainFreeShipping = async (value: boolean) => {
+    if (!selectedGoods.value || !selectedAccountId.value) {
+      showInfo('请先选择商品')
+      return
+    }
+
+    try {
+      const response = await updateAutoBargainFreeShipping({
+        xianyuAccountId: selectedAccountId.value,
+        xyGoodsId: selectedGoods.value.item.xyGoodId,
+        autoBargainFreeShipping: value ? 1 : 0
+      })
+
+      if (response.code === 0 || response.code === 200) {
+        showSuccess(`拼一刀自动免拼${value ? '开启' : '关闭'}成功`)
+        configForm.value.autoBargainFreeShipping = value ? 1 : 0
+        if (baseConfig.value) {
+          baseConfig.value.autoBargainFreeShipping = value ? 1 : 0
+        }
+      } else {
+        throw new Error(response.msg || '操作失败')
+      }
+    } catch (error: any) {
+      console.error('操作失败:', error)
+      configForm.value.autoBargainFreeShipping = value ? 0 : 1
     }
   }
 
@@ -530,16 +645,21 @@ export function useAutoDelivery() {
       return
     }
 
+    const requestSeqAtStart = requestSeq
+    const accountId = selectedAccountId.value
+    const goodsId = selectedGoods.value.item.xyGoodId
     recordsLoading.value = true
     try {
       const req: AutoDeliveryRecordReq = {
-        xianyuAccountId: selectedAccountId.value,
-        xyGoodsId: selectedGoods.value.item.xyGoodId,
+        xianyuAccountId: accountId,
+        xyGoodsId: goodsId,
         pageNum: recordsPageNum.value,
         pageSize: recordsPageSize.value
       }
 
       const response = await getAutoDeliveryRecords(req)
+      if (requestSeqAtStart !== requestSeq || accountId !== selectedAccountId.value
+          || selectedGoods.value?.item.xyGoodId !== goodsId) return
       if (response.code === 0 || response.code === 200) {
         deliveryRecords.value = response.data?.records || []
         recordsTotal.value = response.data?.total || 0
@@ -548,10 +668,13 @@ export function useAutoDelivery() {
       }
     } catch (error: any) {
       console.error('加载自动发货记录失败:', error)
-      deliveryRecords.value = []
-      recordsTotal.value = 0
+      if (requestSeqAtStart === requestSeq && accountId === selectedAccountId.value
+          && selectedGoods.value?.item.xyGoodId === goodsId) {
+        deliveryRecords.value = []
+        recordsTotal.value = 0
+      }
     } finally {
-      recordsLoading.value = false
+      if (requestSeqAtStart === requestSeq) recordsLoading.value = false
     }
   }
 
@@ -769,6 +892,7 @@ export function useAutoDelivery() {
     saveConfig,
     toggleAutoDelivery,
     toggleAutoConfirmShipment,
+    toggleAutoBargainFreeShipping,
     loadDeliveryRecords,
     handleRecordsPageChange,
     viewGoodsDetail,

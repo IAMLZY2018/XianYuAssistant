@@ -1,10 +1,9 @@
 import { ref, reactive, computed, onUnmounted } from 'vue'
-import { useRouter } from 'vue-router'
-import { getAccountList } from '@/api/account'
+import { useRoute, useRouter } from 'vue-router'
+import { storeToRefs } from 'pinia'
 import {
   getGoodsList,
   refreshGoods,
-  getGoodsDetail,
   updateAutoDeliveryStatus,
   updateAutoReplyStatus,
   deleteItem,
@@ -14,21 +13,27 @@ import {
 } from '@/api/goods'
 import { showSuccess, showError, showInfo, showConfirm } from '@/utils'
 import { getGoodsStatusText, formatPrice, formatTime } from '@/utils'
-import type { Account } from '@/types'
 import type { GoodsItemWithConfig, SyncProgressResponse } from '@/api/goods'
+import { useAccountStore } from '@/stores/account'
 
 export function useGoodsManager() {
+  const route = useRoute()
   const router = useRouter()
+  const accountStore = useAccountStore()
+  const { accounts, currentAccountId } = storeToRefs(accountStore)
 
   const loading = ref(false)
   const refreshing = ref(false)
-  const accounts = ref<Account[]>([])
-  const selectedAccountId = ref<number | null>(null)
+  const selectedAccountId = computed({
+    get: () => currentAccountId.value,
+    set: (id: number | null) => accountStore.setCurrentAccountId(id)
+  })
   const statusFilter = ref<string>('')
   const goodsList = ref<GoodsItemWithConfig[]>([])
   const currentPage = ref(1)
   const pageSize = ref(20)
   const total = ref(0)
+  let requestSeq = 0
 
   const dialogs = reactive({
     detail: false,
@@ -96,13 +101,19 @@ export function useGoodsManager() {
   // 加载账号列表
   const loadAccounts = async () => {
     try {
-      const response = await getAccountList()
-      if (response.code === 0 || response.code === 200) {
-        accounts.value = response.data?.accounts || []
-        if (accounts.value.length > 0 && !selectedAccountId.value) {
-          selectedAccountId.value = accounts.value[0]?.id || null
-          await loadGoods()
-        }
+      await accountStore.fetchAccounts()
+      const queryValue = Array.isArray(route.query.accountId) ? route.query.accountId[0] : route.query.accountId
+      const queryId = queryValue ? Number(queryValue) : null
+      if (queryId && accounts.value.some(account => Number(account.id) === queryId)) {
+        accountStore.setCurrentAccountId(queryId)
+      } else {
+        accountStore.ensureValidSelection()
+      }
+      if (selectedAccountId.value) await loadGoods()
+      else {
+        requestSeq++
+        goodsList.value = []
+        total.value = 0
       }
     } catch (error: any) {
       console.error('加载账号列表失败:', error)
@@ -112,14 +123,19 @@ export function useGoodsManager() {
   // 加载商品列表
   const loadGoods = async () => {
     if (!selectedAccountId.value) {
-      showInfo('请先选择账号')
+      requestSeq++
+      goodsList.value = []
+      total.value = 0
+      loading.value = false
       return
     }
 
+    const accountId = selectedAccountId.value
+    const currentRequestSeq = ++requestSeq
     loading.value = true
     try {
       const params: any = {
-        xianyuAccountId: selectedAccountId.value,
+        xianyuAccountId: accountId,
         pageNum: currentPage.value,
         pageSize: pageSize.value
       }
@@ -127,15 +143,19 @@ export function useGoodsManager() {
         params.status = parseInt(statusFilter.value)
       }
       const response = await getGoodsList(params)
+      if (currentRequestSeq !== requestSeq || accountId !== selectedAccountId.value) return
       if (response.code === 0 || response.code === 200) {
         goodsList.value = response.data?.itemsWithConfig || []
         total.value = response.data?.totalCount || 0
       }
     } catch (error: any) {
       console.error('加载商品列表失败:', error)
-      goodsList.value = []
+      if (currentRequestSeq === requestSeq && accountId === selectedAccountId.value) {
+        goodsList.value = []
+        total.value = 0
+      }
     } finally {
-      loading.value = false
+      if (currentRequestSeq === requestSeq) loading.value = false
     }
   }
 
@@ -171,6 +191,9 @@ export function useGoodsManager() {
   // 账号变更
   const handleAccountChange = () => {
     currentPage.value = 1
+    goodsList.value = []
+    total.value = 0
+    selectedGoods.value = null
     loadGoods()
   }
 

@@ -58,6 +58,7 @@ const {
   saveConfig,
   toggleAutoDelivery,
   toggleAutoConfirmShipment,
+  toggleAutoBargainFreeShipping,
   loadDeliveryRecords,
   handleRecordsPageChange,
   viewGoodsDetail,
@@ -353,6 +354,18 @@ onMounted(() => {
                     :checked="configForm.autoConfirmShipment === 1"
                     :disabled="selectedGoods.xianyuAutoDeliveryOn !== 1"
                     @change="toggleAutoConfirmShipment(($event.target as HTMLInputElement).checked)"
+                  />
+                  <span class="ad__switch-track"></span>
+                  <span class="ad__switch-thumb"></span>
+                </label>
+              </div>
+              <div class="ad__master-toggle" title="仅在收到“我已小刀，待刀成”卡片时调用免拼，成功小刀待发货后再自动发卡">
+                <div class="ad__toggle-label">拼一刀自动免拼</div>
+                <label class="ad__switch ad__switch--sm">
+                  <input
+                    type="checkbox"
+                    :checked="configForm.autoBargainFreeShipping === 1"
+                    @change="toggleAutoBargainFreeShipping(($event.target as HTMLInputElement).checked)"
                   />
                   <span class="ad__switch-track"></span>
                   <span class="ad__switch-thumb"></span>

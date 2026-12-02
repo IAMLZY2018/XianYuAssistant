@@ -14,12 +14,14 @@ import com.feijimiao.xianyuassistant.entity.XianyuCookie;
 import com.feijimiao.xianyuassistant.mapper.XianyuAccountMapper;
 import com.feijimiao.xianyuassistant.mapper.XianyuCookieMapper;
 import com.feijimiao.xianyuassistant.service.CookieRefreshService;
+import com.feijimiao.xianyuassistant.service.ExternalBrowserBridgeService;
 import com.feijimiao.xianyuassistant.service.OperationLogService;
 import com.feijimiao.xianyuassistant.utils.SessionCookieJar;
 import com.feijimiao.xianyuassistant.utils.XianyuSignUtils;
 import lombok.extern.slf4j.Slf4j;
 import okhttp3.*;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Service;
 
 import java.util.*;
@@ -55,6 +57,16 @@ public class CookieRefreshServiceImpl implements CookieRefreshService {
 
     @Autowired
     private PlaywrightManager playwrightManager;
+
+    @Autowired
+    private ExternalBrowserBridgeService externalBrowserBridgeService;
+
+    @Autowired
+    @Lazy
+    private com.feijimiao.xianyuassistant.service.AccountRiskGuardService riskGuardService;
+
+    @Autowired
+    private com.feijimiao.xianyuassistant.service.AccountMtopPacer accountMtopPacer;
 
     @Autowired(required = false)
     private com.feijimiao.xianyuassistant.service.EmailNotifyService emailNotifyService;
@@ -118,10 +130,15 @@ public class CookieRefreshServiceImpl implements CookieRefreshService {
     private boolean doCheckLoginStatusWithRetry(Long accountId, int retryCount, boolean logOperation) {
         if (retryCount >= 2) {
             log.error("【账号{}】Login检查失败，重试次数过多", accountId);
+            riskGuardService.recordSessionExpired(accountId, "SESSION_RENEWAL", "登录状态连续检查失败");
             return false;
         }
 
         try {
+            if (!riskGuardService.isOperationAllowed(accountId, "SESSION_RENEWAL")) {
+                log.warn("【账号{}】当前风控或会话冷却阻止Cookie续期", accountId);
+                return false;
+            }
             String logPrefix = logOperation ? "主动保活" : "被动检查";
             log.info("【账号{}】开始{}登录状态... (重试次数: {}/2)", accountId, logPrefix, retryCount);
 
@@ -139,6 +156,9 @@ public class CookieRefreshServiceImpl implements CookieRefreshService {
 
             String oldCookieStr = cookie.getCookieText();
             Map<String, String> cookies = XianyuSignUtils.parseCookies(oldCookieStr);
+
+            accountMtopPacer.acquireSlotAndWait(String.valueOf(accountId),
+                    com.feijimiao.xianyuassistant.service.AccountMtopPacer.PacingTier.BACKGROUND);
 
             SessionCookieJar cookieJar = new SessionCookieJar(oldCookieStr);
 
@@ -164,7 +184,7 @@ public class CookieRefreshServiceImpl implements CookieRefreshService {
 
             Request request = new Request.Builder()
                     .url(HAS_LOGIN_URL)
-                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+                    .header("User-Agent", com.feijimiao.xianyuassistant.config.BrowserFingerprintProvider.userAgent())
                     .header("Accept", "application/json, text/plain, */*")
                     .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
                     .header("Referer", "https://passport.goofish.com/")
@@ -183,7 +203,7 @@ public class CookieRefreshServiceImpl implements CookieRefreshService {
                 }
 
                 String responseBody = response.body().string();
-                log.debug("【账号{}】hasLogin响应: {}", accountId, responseBody);
+                log.debug("【账号{}】hasLogin响应已收到，长度={}", accountId, responseBody == null ? 0 : responseBody.length());
 
                 // 检测风控（参考Python实现）
                 boolean isRiskControl = responseBody != null && (
@@ -192,7 +212,9 @@ public class CookieRefreshServiceImpl implements CookieRefreshService {
                     responseBody.contains("FAIL_SYS_RGV587_ERROR"));
 
                 if (isRiskControl) {
-                    log.error("【账号{}】❌ hasLogin触发风控: {}", accountId, responseBody);
+                    riskGuardService.recordFailure(accountId, "SESSION_RENEWAL", "RGV587_ERROR",
+                            "hasLogin触发风控验证", null);
+                    log.error("【账号{}】❌ hasLogin触发风控", accountId);
                     log.error("【账号{}】系统目前无法自动解决，请进入闲鱼网页版-点击消息-过滑块-复制最新的Cookie", accountId);
                     
                     // 标记为失效（风控）
@@ -212,17 +234,6 @@ public class CookieRefreshServiceImpl implements CookieRefreshService {
                             String.valueOf(accountId),
                             null, null, "触发风控", null);
 
-                    // 发送邮件通知
-                    try {
-                        XianyuAccount account = accountMapper.selectById(accountId);
-                        String accountNote = account != null ? account.getAccountNote() : null;
-                        if (emailNotifyService != null) {
-                            emailNotifyService.sendCaptchaRequiredEmail(accountId, accountNote, "hasLogin时触发风控验证");
-                        }
-                    } catch (Exception e) {
-                        log.error("【账号{}】发送风控验证邮件通知失败", accountId, e);
-                    }
-
                     throw new com.feijimiao.xianyuassistant.exception.CaptchaRequiredException(
                         "触发风控，请进入闲鱼网页版过滑块后更新Cookie");
                 }
@@ -234,6 +245,7 @@ public class CookieRefreshServiceImpl implements CookieRefreshService {
                 Map<String, Object> content = (Map<String, Object>) responseMap.get("content");
 
                 if (content != null && Boolean.TRUE.equals(content.get("success"))) {
+                    riskGuardService.recordSuccess(accountId, "SESSION_RENEWAL");
                     log.info("【账号{}】✅ 登录状态有效", accountId);
 
                     String newCookieStr = cookieJar.getCookieString();
@@ -258,10 +270,7 @@ public class CookieRefreshServiceImpl implements CookieRefreshService {
                         );
 
                         if (mh5tkUpdated) {
-                            log.info("【账号{}】✅ _m_h5_tk已从hasLogin响应中更新: {} -> {}",
-                                    accountId,
-                                    oldMh5tk != null ? oldMh5tk.substring(0, Math.min(20, oldMh5tk.length())) + "..." : "null",
-                                    newMh5tk.substring(0, Math.min(20, newMh5tk.length())) + "...");
+                            log.info("【账号{}】✅ _m_h5_tk已从hasLogin响应中更新", accountId);
                         }
                         log.info("【账号{}】✅ Cookie已通过SessionCookieJar自动更新到数据库", accountId);
                     } else {
@@ -346,6 +355,9 @@ public class CookieRefreshServiceImpl implements CookieRefreshService {
                 boolean success = doCheckLoginStatus(accountId, true); // 主动刷新，记录日志
                 if (!success) {
                     log.warn("【账号{}】hasLogin刷新失败，开始触发浏览器兜底刷新Cookie", accountId);
+                    if (!riskGuardService.isOperationAllowed(accountId, "SESSION_RENEWAL")) {
+                        return false;
+                    }
                     operationLogService.log(accountId,
                             OperationConstants.Type.REFRESH,
                             OperationConstants.Module.COOKIE,
@@ -460,7 +472,47 @@ public class CookieRefreshServiceImpl implements CookieRefreshService {
 
         lastBrowserRefreshTime.put(accountId, System.currentTimeMillis());
 
-        try (BrowserContext context = playwrightManager.createContext()) {
+        if (externalBrowserBridgeService.isEnabled()) {
+            try {
+                ExternalBrowserBridgeService.BridgeCookieResult bridgeResult = externalBrowserBridgeService
+                        .refreshCookieViaPatchright(accountId, cookie.getCookieText(),
+                                playwrightManager.getAccountProfileDirectory(accountId), 45);
+                if (bridgeResult.isSuccess()) {
+                    Map<String, String> mergedCookies = new LinkedHashMap<>(existingCookies);
+                    mergedCookies.putAll(XianyuSignUtils.parseCookies(bridgeResult.getCookieText()));
+                    String bridgedCookieText = mergedCookies.entrySet().stream()
+                            .map(entry -> entry.getKey() + "=" + entry.getValue())
+                            .collect(java.util.stream.Collectors.joining("; "));
+                    String bridgedMh5Tk = mergedCookies.get("_m_h5_tk");
+                    if (mergedCookies.containsKey("unb") && bridgedMh5Tk != null && !bridgedMh5Tk.isBlank()) {
+                        cookieMapper.update(null,
+                                new LambdaUpdateWrapper<XianyuCookie>()
+                                        .eq(XianyuCookie::getXianyuAccountId, accountId)
+                                        .set(XianyuCookie::getCookieText, bridgedCookieText)
+                                        .set(XianyuCookie::getCookieStatus, 1)
+                                        .set(XianyuCookie::getMH5Tk, bridgedMh5Tk));
+                        operationLogService.log(accountId,
+                                OperationConstants.Type.REFRESH,
+                                OperationConstants.Module.COOKIE,
+                                "Patchright 外置浏览器刷新Cookie成功",
+                                OperationConstants.Status.SUCCESS,
+                                OperationConstants.TargetType.COOKIE,
+                                String.valueOf(accountId),
+                                null, null, null, null);
+                        return true;
+                    }
+                    log.warn("【账号{}】Patchright 未返回完整会话Cookie，回退 Java Playwright", accountId);
+                } else {
+                    log.warn("【账号{}】Patchright 刷新失败(code={})，回退 Java Playwright",
+                            accountId, bridgeResult.getErrorCode());
+                }
+            } catch (Exception e) {
+                log.warn("【账号{}】Patchright 桥接异常，回退 Java Playwright", accountId, e);
+            }
+        }
+
+        try (PlaywrightManager.ManagedPersistentContext managed = playwrightManager.openPersistentContextForAccount(accountId)) {
+            BrowserContext context = managed.context();
             List<Cookie> browserCookies = buildBrowserCookies(existingCookies);
             context.addCookies(browserCookies);
 

@@ -18,6 +18,8 @@ import java.util.concurrent.ConcurrentHashMap;
 @Service
 public class ManualModeServiceImpl implements ManualModeService {
 
+    private static final long LEGACY_ACCOUNT_ID = 0L;
+
     @Autowired
     private WebSocketConfig config;
     
@@ -26,12 +28,16 @@ public class ManualModeServiceImpl implements ManualModeService {
     
     @Override
     public boolean isManualMode(String chatId) {
-        if (!manualModeConversations.containsKey(chatId)) {
+        return isManualMode(LEGACY_ACCOUNT_ID, chatId);
+    }
+
+    @Override
+    public boolean isManualMode(Long accountId, String chatId) {
+        String key = key(accountId, chatId);
+        if (key == null) {
             return false;
         }
-        
-        // 检查是否超时
-        Long timestamp = manualModeConversations.get(chatId);
+        Long timestamp = manualModeConversations.get(key);
         if (timestamp == null) {
             return false;
         }
@@ -40,8 +46,8 @@ public class ManualModeServiceImpl implements ManualModeService {
         long timeout = config.getManualModeTimeout();
         
         if (currentTime - timestamp > timeout) {
-            // 超时，自动退出人工模式
-            exitManualMode(chatId);
+            manualModeConversations.remove(key, timestamp);
+            log.info("人工接管模式超时退出: accountId={}, chatId={}", accountId, chatId);
             return false;
         }
         
@@ -50,26 +56,48 @@ public class ManualModeServiceImpl implements ManualModeService {
     
     @Override
     public String toggleManualMode(String chatId) {
-        if (isManualMode(chatId)) {
-            exitManualMode(chatId);
+        return toggleManualMode(LEGACY_ACCOUNT_ID, chatId);
+    }
+
+    @Override
+    public String toggleManualMode(Long accountId, String chatId) {
+        if (isManualMode(accountId, chatId)) {
+            exitManualMode(accountId, chatId);
             return "auto";
         } else {
-            enterManualMode(chatId);
+            enterManualMode(accountId, chatId);
             return "manual";
         }
     }
     
     @Override
     public void enterManualMode(String chatId) {
+        enterManualMode(LEGACY_ACCOUNT_ID, chatId);
+    }
+
+    @Override
+    public void enterManualMode(Long accountId, String chatId) {
+        String key = key(accountId, chatId);
+        if (key == null) {
+            return;
+        }
         long currentTime = System.currentTimeMillis() / 1000;
-        manualModeConversations.put(chatId, currentTime);
-        log.info("✅ 进入人工接管模式: chatId={}", chatId);
+        manualModeConversations.put(key, currentTime);
+        log.info("✅ 进入人工接管模式: accountId={}, chatId={}", accountId, chatId);
     }
     
     @Override
     public void exitManualMode(String chatId) {
-        manualModeConversations.remove(chatId);
-        log.info("✅ 退出人工接管模式: chatId={}", chatId);
+        exitManualMode(LEGACY_ACCOUNT_ID, chatId);
+    }
+
+    @Override
+    public void exitManualMode(Long accountId, String chatId) {
+        String key = key(accountId, chatId);
+        if (key != null) {
+            manualModeConversations.remove(key);
+            log.info("✅ 退出人工接管模式: accountId={}, chatId={}", accountId, chatId);
+        }
     }
     
     @Override
@@ -85,8 +113,9 @@ public class ManualModeServiceImpl implements ManualModeService {
         
         for (Map.Entry<String, Long> entry : manualModeConversations.entrySet()) {
             if (currentTime - entry.getValue() > timeout) {
-                exitManualMode(entry.getKey());
-                count++;
+                if (manualModeConversations.remove(entry.getKey(), entry.getValue())) {
+                    count++;
+                }
             }
         }
         
@@ -104,5 +133,12 @@ public class ManualModeServiceImpl implements ManualModeService {
     @Scheduled(fixedRate = 300000)
     public void scheduledCleanup() {
         cleanupExpiredManualModes();
+    }
+
+    private String key(Long accountId, String chatId) {
+        if (accountId == null || accountId < 0 || chatId == null || chatId.isBlank()) {
+            return null;
+        }
+        return accountId + ":" + chatId;
     }
 }

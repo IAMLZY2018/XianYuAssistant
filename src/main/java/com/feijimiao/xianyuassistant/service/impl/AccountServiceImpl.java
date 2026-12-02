@@ -1,10 +1,19 @@
 package com.feijimiao.xianyuassistant.service.impl;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.feijimiao.xianyuassistant.entity.XianyuAccount;
 import com.feijimiao.xianyuassistant.entity.XianyuCookie;
 import com.feijimiao.xianyuassistant.entity.XianyuChatMessage;
 import com.feijimiao.xianyuassistant.entity.XianyuGoodsInfo;
+import com.feijimiao.xianyuassistant.entity.XianyuKamiConfig;
+import com.feijimiao.xianyuassistant.entity.XianyuKeywordReplyRule;
+import com.feijimiao.xianyuassistant.entity.XianyuKamiItem;
+import com.feijimiao.xianyuassistant.entity.XianyuKamiUsageRecord;
+import com.feijimiao.xianyuassistant.entity.XianyuKeywordReplyContent;
+import com.feijimiao.xianyuassistant.entity.XianyuGoodsSku;
+import com.feijimiao.xianyuassistant.entity.XianyuGoodsSkuProperty;
+import com.feijimiao.xianyuassistant.entity.XianyuRiskControlLog;
 import com.feijimiao.xianyuassistant.mapper.XianyuAccountMapper;
 import com.feijimiao.xianyuassistant.mapper.XianyuCookieMapper;
 import com.feijimiao.xianyuassistant.mapper.XianyuChatMessageMapper;
@@ -14,11 +23,29 @@ import com.feijimiao.xianyuassistant.mapper.XianyuGoodsAutoDeliveryConfigMapper;
 import com.feijimiao.xianyuassistant.mapper.XianyuGoodsOrderMapper;
 import com.feijimiao.xianyuassistant.mapper.XianyuGoodsAutoReplyRecordMapper;
 import com.feijimiao.xianyuassistant.mapper.XianyuOperationLogMapper;
+import com.feijimiao.xianyuassistant.mapper.XianyuKamiConfigMapper;
+import com.feijimiao.xianyuassistant.mapper.XianyuKamiItemMapper;
+import com.feijimiao.xianyuassistant.mapper.XianyuKamiUsageRecordMapper;
+import com.feijimiao.xianyuassistant.mapper.XianyuKeywordReplyRuleMapper;
+import com.feijimiao.xianyuassistant.mapper.XianyuKeywordReplyContentMapper;
+import com.feijimiao.xianyuassistant.mapper.XianyuGoodsSkuMapper;
+import com.feijimiao.xianyuassistant.mapper.XianyuGoodsSkuPropertyMapper;
+import com.feijimiao.xianyuassistant.mapper.XianyuHumanInterventionRecordMapper;
+import com.feijimiao.xianyuassistant.mapper.XianyuRiskControlLogMapper;
+import com.feijimiao.xianyuassistant.mapper.XianyuAccountRiskStateMapper;
+import com.feijimiao.xianyuassistant.mapper.XianyuOrderReconciliationMapper;
 import com.feijimiao.xianyuassistant.service.AccountService;
+import com.feijimiao.xianyuassistant.exception.BusinessException;
+import com.feijimiao.xianyuassistant.service.WebSocketTokenService;
+import com.feijimiao.xianyuassistant.utils.AccountDisplayNameUtils;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
@@ -60,6 +87,48 @@ public class AccountServiceImpl implements AccountService {
     
     @Autowired
     private XianyuOperationLogMapper operationLogMapper;
+
+    @Autowired
+    @Lazy
+    private com.feijimiao.xianyuassistant.service.AccountRiskGuardService riskGuardService;
+
+    @Autowired
+    @Lazy
+    private WebSocketTokenService webSocketTokenService;
+
+    @Autowired
+    private AccountDisplayNameUtils accountDisplayNameUtils;
+
+    @Autowired
+    private XianyuKamiConfigMapper kamiConfigMapper;
+    @Autowired
+    private XianyuKamiItemMapper kamiItemMapper;
+    @Autowired
+    private XianyuKamiUsageRecordMapper kamiUsageRecordMapper;
+    @Autowired
+    private XianyuKeywordReplyRuleMapper keywordReplyRuleMapper;
+    @Autowired
+    private XianyuKeywordReplyContentMapper keywordReplyContentMapper;
+    @Autowired
+    private XianyuGoodsSkuMapper goodsSkuMapper;
+    @Autowired
+    private XianyuGoodsSkuPropertyMapper goodsSkuPropertyMapper;
+    @Autowired
+    private XianyuHumanInterventionRecordMapper humanInterventionRecordMapper;
+    @Autowired
+    private XianyuRiskControlLogMapper riskControlLogMapper;
+    @Autowired
+    private XianyuAccountRiskStateMapper accountRiskStateMapper;
+    @Autowired
+    private XianyuOrderReconciliationMapper orderReconciliationMapper;
+
+    @Autowired
+    @Lazy
+    private com.feijimiao.xianyuassistant.service.WebSocketService webSocketService;
+    @Autowired
+    private com.feijimiao.xianyuassistant.config.PlaywrightManager playwrightManager;
+    @Autowired
+    private PlatformTransactionManager transactionManager;
     
     private static final DateTimeFormatter DATETIME_FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     
@@ -83,20 +152,18 @@ public class AccountServiceImpl implements AccountService {
      * @param cookie Cookie字符串
      * @return _m_h5_tk值，如果未找到则返回null
      */
-    private String extractMH5TkFromCookie(String cookie) {
-        if (cookie == null || cookie.isEmpty()) {
-            return null;
+    private java.util.Map<String, String> parseCookieText(String cookieText) {
+        java.util.Map<String, String> values = new java.util.HashMap<>();
+        if (cookieText == null || cookieText.isBlank()) {
+            return values;
         }
-        
-        // 查找_m_h5_tk=后面的值
-        String[] cookieParts = cookie.split(";\\s*");
-        for (String part : cookieParts) {
-            if (part.startsWith("_m_h5_tk=")) {
-                return part.substring(9); // "_m_h5_tk=".length() = 9
+        for (String part : cookieText.split(";\\s*")) {
+            int separator = part.indexOf('=');
+            if (separator > 0) {
+                values.put(part.substring(0, separator).trim(), part.substring(separator + 1).trim());
             }
         }
-        
-        return null;
+        return values;
     }
 
     @Override
@@ -109,23 +176,51 @@ public class AccountServiceImpl implements AccountService {
     @Transactional(rollbackFor = Exception.class)
     public Long saveAccountAndCookie(String accountNote, String unb, String cookieText, String mH5Tk) {
         try {
-            log.info("开始保存账号和Cookie: accountNote={}, unb={}, 包含m_h5_tk={}", 
-                    accountNote, unb, mH5Tk != null);
+            if (cookieText == null || cookieText.isBlank()) {
+                throw new BusinessException("Cookie不能为空");
+            }
+            java.util.Map<String, String> parsedCookies = parseCookieText(cookieText);
+            String cookieUnb = parsedCookies.get("unb");
+            if (unb == null || unb.isBlank()) {
+                unb = cookieUnb;
+            }
+            if (unb == null || unb.isBlank()) {
+                throw new BusinessException("无法从Cookie中提取UNB");
+            }
+            if (cookieUnb != null && !cookieUnb.isBlank() && !unb.equals(cookieUnb)) {
+                throw new BusinessException("UNB与Cookie不一致");
+            }
+            if (accountNote != null && accountNote.length() > 100) {
+                throw new BusinessException("账号备注不能超过100个字符");
+            }
+            if (mH5Tk == null || mH5Tk.isBlank()) {
+                mH5Tk = parsedCookies.get("_m_h5_tk");
+            }
 
             // 1. 检查账号是否已存在（根据UNB）
             LambdaQueryWrapper<XianyuAccount> accountQuery = new LambdaQueryWrapper<>();
-            accountQuery.eq(XianyuAccount::getUnb, unb);
-            XianyuAccount existingAccount = accountMapper.selectOne(accountQuery);
+            accountQuery.eq(XianyuAccount::getUnb, unb).last("LIMIT 2");
+            java.util.List<XianyuAccount> matchingAccounts = accountMapper.selectList(accountQuery);
+            if (matchingAccounts.size() > 1) {
+                log.warn("发现重复UNB账号记录，拒绝自动选择或覆盖: 命中数量至少为2");
+                throw new BusinessException("发现重复UNB账号记录，请先人工核查后再更新Cookie");
+            }
+            XianyuAccount existingAccount = matchingAccounts.isEmpty() ? null : matchingAccounts.get(0);
 
             Long accountId;
             if (existingAccount != null) {
-                // 账号已存在，更新信息
+                // 默认扫码备注不覆盖用户自行设置的名称。
                 accountId = existingAccount.getId();
-                existingAccount.setAccountNote(accountNote);
+                String generatedNote = "账号_" + unb.substring(0, Math.min(8, unb.length()));
+                if (existingAccount.getAccountNote() == null || existingAccount.getAccountNote().isBlank()
+                        || (accountNote != null && !accountNote.isBlank()
+                        && !accountNote.equals(generatedNote))) {
+                    existingAccount.setAccountNote(accountNote);
+                }
                 existingAccount.setStatus(1); // 正常状态
                 existingAccount.setUpdatedTime(getCurrentTimeString());
                 accountMapper.updateById(existingAccount);
-                log.info("账号已存在，更新账号信息: accountId={}", accountId);
+                accountNote = existingAccount.getAccountNote();
             } else {
                 // 创建新账号
                 XianyuAccount account = new XianyuAccount();
@@ -137,21 +232,29 @@ public class AccountServiceImpl implements AccountService {
                 accountMapper.insert(account);
                 accountId = account.getId();
                 log.info("创建新账号成功: accountId={}", accountId);
+                accountNote = account.getAccountNote();
             }
+
+            accountDisplayNameUtils.updateCache(accountId, accountNote);
 
             // 2. 保存或更新Cookie
             LambdaQueryWrapper<XianyuCookie> cookieQuery = new LambdaQueryWrapper<>();
-            cookieQuery.eq(XianyuCookie::getXianyuAccountId, accountId);
+            cookieQuery.eq(XianyuCookie::getXianyuAccountId, accountId)
+                    .orderByDesc(XianyuCookie::getCreatedTime)
+                    .last("LIMIT 1");
             XianyuCookie existingCookie = cookieMapper.selectOne(cookieQuery);
 
             if (existingCookie != null) {
                 // Cookie已存在，更新
-                existingCookie.setCookieText(cookieText);
-                existingCookie.setMH5Tk(mH5Tk);
-                existingCookie.setCookieStatus(1); // 有效状态
-                existingCookie.setExpireTime(getFutureTimeString(30)); // 30天后过期
-                existingCookie.setUpdatedTime(getCurrentTimeString());
-                cookieMapper.updateById(existingCookie);
+                cookieMapper.update(null, new LambdaUpdateWrapper<XianyuCookie>()
+                        .eq(XianyuCookie::getId, existingCookie.getId())
+                        .set(XianyuCookie::getCookieText, cookieText)
+                        .set(XianyuCookie::getMH5Tk, mH5Tk)
+                        .set(XianyuCookie::getCookieStatus, 1)
+                        .set(XianyuCookie::getWebsocketToken, null)
+                        .set(XianyuCookie::getTokenExpireTime, 0L)
+                        .set(XianyuCookie::getExpireTime, getFutureTimeString(30))
+                        .set(XianyuCookie::getUpdatedTime, getCurrentTimeString()));
                 log.info("更新Cookie成功: cookieId={}, m_h5_tk={}", 
                         existingCookie.getId(), mH5Tk != null ? "已保存" : "未提供");
             } else {
@@ -161,6 +264,8 @@ public class AccountServiceImpl implements AccountService {
                 cookie.setCookieText(cookieText);
                 cookie.setMH5Tk(mH5Tk);
                 cookie.setCookieStatus(1);
+                cookie.setWebsocketToken(null);
+                cookie.setTokenExpireTime(0L);
                 cookie.setExpireTime(getFutureTimeString(30));
                 cookie.setCreatedTime(getCurrentTimeString());
                 cookie.setUpdatedTime(getCurrentTimeString());
@@ -169,12 +274,19 @@ public class AccountServiceImpl implements AccountService {
                         cookie.getId(), mH5Tk != null ? "已保存" : "未提供");
             }
 
-            log.info("保存账号和Cookie完成: accountId={}, accountNote={}", accountId, accountNote);
+            webSocketTokenService.clearCaptchaWait(accountId);
+            if (mH5Tk != null && !mH5Tk.isBlank()) {
+                riskGuardService.clearRiskStateManually(accountId, "更新有效Cookie");
+            }
+
+            log.info("保存账号和Cookie完成: accountId={}", accountId);
             return accountId;
 
+        } catch (BusinessException e) {
+            throw e;
         } catch (Exception e) {
-            log.error("保存账号和Cookie失败: accountNote={}, unb={}", accountNote, unb, e);
-            throw new RuntimeException("保存账号和Cookie失败: " + e.getMessage(), e);
+            log.error("保存账号和Cookie失败", e);
+            throw new BusinessException("保存账号和Cookie失败", e);
         }
     }
 
@@ -449,56 +561,104 @@ public class AccountServiceImpl implements AccountService {
     }
     
     @Override
-    @Transactional(rollbackFor = Exception.class)
     public boolean deleteAccountAndRelatedData(Long accountId) {
+        if (accountId == null || accountId <= 0) {
+            throw new BusinessException("账号ID无效");
+        }
+        if (!webSocketService.beginStopping(accountId)) {
+            throw new BusinessException("账号正在删除中，请稍候");
+        }
+
         try {
-            log.info("开始删除账号及其所有关联数据: accountId={}", accountId);
-            
-            // 1. 删除闲鱼聊天消息表数据
-            int chatMessageCount = chatMessageMapper.deleteByAccountId(accountId);
-            log.info("删除聊天消息数据: accountId={}, 删除数量={}", accountId, chatMessageCount);
-            
-            // 2. 删除闲鱼商品信息表数据
-            LambdaQueryWrapper<XianyuGoodsInfo> goodsInfoQuery = new LambdaQueryWrapper<>();
-            goodsInfoQuery.eq(XianyuGoodsInfo::getXianyuAccountId, accountId);
-            int goodsInfoCount = goodsInfoMapper.delete(goodsInfoQuery);
-            log.info("删除商品信息数据: accountId={}, 删除数量={}", accountId, goodsInfoCount);
-            
-            // 3. 删除闲鱼商品配置表数据
-            int goodsConfigCount = goodsConfigMapper.deleteByAccountId(accountId);
-            log.info("删除商品配置数据: accountId={}, 删除数量={}", accountId, goodsConfigCount);
-            
-            // 4. 删除闲鱼商品自动发货配置表数据
-            int autoDeliveryConfigCount = autoDeliveryConfigMapper.deleteByAccountId(accountId);
-            log.info("删除自动发货配置数据: accountId={}, 删除数量={}", accountId, autoDeliveryConfigCount);
-            
-            // 5. 删除订单数据
-            int orderCount = orderMapper.deleteByAccountId(accountId);
-            log.info("删除订单数据: accountId={}, 删除数量={}", accountId, orderCount);
-            
-            // 6. 删除自动回复记录数据
-            int autoReplyRecordCount = autoReplyRecordMapper.deleteByAccountId(accountId);
-            log.info("删除自动回复记录数据: accountId={}, 删除数量={}", accountId, autoReplyRecordCount);
-            
-            // 7. 删除操作记录数据
-            int operationLogCount = operationLogMapper.deleteByAccountId(accountId);
-            log.info("删除操作记录数据: accountId={}, 删除数量={}", accountId, operationLogCount);
-            
-            // 8. 删除Cookie数据
-            LambdaQueryWrapper<XianyuCookie> cookieQuery = new LambdaQueryWrapper<>();
-            cookieQuery.eq(XianyuCookie::getXianyuAccountId, accountId);
-            int cookieCount = cookieMapper.delete(cookieQuery);
-            log.info("删除Cookie数据: accountId={}, 删除数量={}", accountId, cookieCount);
-            
-            // 10. 删除闲鱼账号表数据
-            int accountCount = accountMapper.deleteById(accountId);
-            log.info("删除账号数据: accountId={}, 删除数量={}", accountId, accountCount);
-            
-            log.info("账号及其所有关联数据删除成功: accountId={}", accountId);
+            webSocketService.stopWebSocket(accountId);
+            webSocketTokenService.clearCaptchaWait(accountId);
+
+            TransactionTemplate transaction = new TransactionTemplate(transactionManager);
+            transaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+            Integer deletedAccountCount = transaction.execute(status -> {
+                LambdaQueryWrapper<XianyuKamiConfig> kamiConfigQuery = new LambdaQueryWrapper<>();
+                kamiConfigQuery.eq(XianyuKamiConfig::getXianyuAccountId, accountId);
+                java.util.List<XianyuKamiConfig> kamiConfigs = kamiConfigMapper.selectList(kamiConfigQuery);
+                java.util.List<Long> kamiConfigIds = kamiConfigs.stream()
+                        .map(XianyuKamiConfig::getId).filter(java.util.Objects::nonNull).toList();
+
+                // 卡密依赖顺序：使用记录 -> 卡密明细 -> 卡密配置。
+                kamiUsageRecordMapper.delete(new LambdaQueryWrapper<XianyuKamiUsageRecord>()
+                        .eq(XianyuKamiUsageRecord::getXianyuAccountId, accountId));
+                if (!kamiConfigIds.isEmpty()) {
+                    kamiItemMapper.delete(new LambdaQueryWrapper<XianyuKamiItem>()
+                            .in(XianyuKamiItem::getKamiConfigId, kamiConfigIds));
+                }
+                kamiConfigMapper.delete(new LambdaQueryWrapper<XianyuKamiConfig>()
+                        .eq(XianyuKamiConfig::getXianyuAccountId, accountId));
+
+                // 关键词回复依赖顺序：内容 -> 规则。
+                LambdaQueryWrapper<XianyuKeywordReplyRule> keywordRuleQuery = new LambdaQueryWrapper<>();
+                keywordRuleQuery.eq(XianyuKeywordReplyRule::getXianyuAccountId, accountId);
+                java.util.List<Long> keywordRuleIds = keywordReplyRuleMapper.selectList(keywordRuleQuery).stream()
+                        .map(XianyuKeywordReplyRule::getId).filter(java.util.Objects::nonNull).toList();
+                if (!keywordRuleIds.isEmpty()) {
+                    keywordReplyContentMapper.delete(new LambdaQueryWrapper<XianyuKeywordReplyContent>()
+                            .in(XianyuKeywordReplyContent::getRuleId, keywordRuleIds));
+                }
+                keywordReplyRuleMapper.delete(new LambdaQueryWrapper<XianyuKeywordReplyRule>()
+                        .eq(XianyuKeywordReplyRule::getXianyuAccountId, accountId));
+
+                // SKU 属性与 SKU 均按账号归属删除。
+                goodsSkuPropertyMapper.delete(new LambdaQueryWrapper<XianyuGoodsSkuProperty>()
+                        .eq(XianyuGoodsSkuProperty::getXianyuAccountId, accountId));
+                goodsSkuMapper.delete(new LambdaQueryWrapper<XianyuGoodsSku>()
+                        .eq(XianyuGoodsSku::getXianyuAccountId, accountId));
+
+                humanInterventionRecordMapper.deleteByAccountId(accountId);
+                orderReconciliationMapper.deleteByAccountId(accountId);
+                riskControlLogMapper.delete(new LambdaQueryWrapper<XianyuRiskControlLog>()
+                        .eq(XianyuRiskControlLog::getXianyuAccountId, accountId));
+                accountRiskStateMapper.deleteById(accountId);
+
+                // 其余关联表按子表到父表顺序删除。
+                chatMessageMapper.deleteByAccountId(accountId);
+                autoReplyRecordMapper.deleteByAccountId(accountId);
+                orderMapper.deleteByAccountId(accountId);
+                autoDeliveryConfigMapper.deleteByAccountId(accountId);
+                goodsConfigMapper.deleteByAccountId(accountId);
+                goodsInfoMapper.delete(new LambdaQueryWrapper<XianyuGoodsInfo>()
+                        .eq(XianyuGoodsInfo::getXianyuAccountId, accountId));
+                operationLogMapper.deleteByAccountId(accountId);
+                cookieMapper.delete(new LambdaQueryWrapper<XianyuCookie>()
+                        .eq(XianyuCookie::getXianyuAccountId, accountId));
+                return accountMapper.deleteById(accountId);
+            });
+
+            if (deletedAccountCount == null || deletedAccountCount == 0) {
+                return false;
+            }
+
+            try {
+                accountDisplayNameUtils.clearCache(accountId);
+            } catch (Exception cleanupError) {
+                log.error("账号已删除，但清理显示名称缓存失败: accountId={}", accountId, cleanupError);
+            }
+            try {
+                riskGuardService.evictAccountCache(accountId);
+            } catch (Exception cleanupError) {
+                log.error("账号已删除，但清理风控缓存失败: accountId={}", accountId, cleanupError);
+            }
+            try {
+                playwrightManager.deleteAccountProfileDirectory(accountId);
+            } catch (Exception cleanupError) {
+                log.error("账号已删除，但清理浏览器Profile失败: accountId={}", accountId, cleanupError);
+            }
+            log.info("账号及其全部关联数据删除成功: accountId={}", accountId);
             return true;
         } catch (Exception e) {
             log.error("删除账号及其关联数据失败: accountId={}", accountId, e);
-            throw new RuntimeException("删除账号失败: " + e.getMessage(), e);
+            if (e instanceof BusinessException businessException) {
+                throw businessException;
+            }
+            throw new BusinessException("删除账号失败", e);
+        } finally {
+            webSocketService.endStopping(accountId);
         }
     }
     
@@ -506,36 +666,62 @@ public class AccountServiceImpl implements AccountService {
     @Transactional(rollbackFor = Exception.class)
     public boolean updateAccountCookie(Long accountId, String unb, String cookieText) {
         try {
-            log.info("更新账号Cookie: accountId={}, unb={}", accountId, unb);
+            if (accountId == null || accountId <= 0) {
+                throw new BusinessException("账号ID无效");
+            }
+            if (cookieText == null || cookieText.isBlank()) {
+                throw new BusinessException("Cookie不能为空");
+            }
+            java.util.Map<String, String> parsedCookies = parseCookieText(cookieText);
+            String cookieUnb = parsedCookies.get("unb");
+            if (unb == null || unb.isBlank() || cookieUnb == null || cookieUnb.isBlank()) {
+                throw new BusinessException("无法从Cookie中提取UNB");
+            }
+            if (!unb.equals(cookieUnb)) {
+                throw new BusinessException("UNB与Cookie不一致");
+            }
 
             // 1. 更新账号的UNB
             XianyuAccount account = accountMapper.selectById(accountId);
             if (account == null) {
-                log.warn("账号不存在: accountId={}", accountId);
-                return false;
+                throw new BusinessException("账号不存在");
             }
-            
+
+            if (account.getUnb() != null && !account.getUnb().isBlank() && !account.getUnb().equals(unb)) {
+                throw new BusinessException("Cookie对应的闲鱼账号(UNB)与当前账号不一致，禁止覆盖，请重新选择正确账号");
+            }
+            LambdaQueryWrapper<XianyuAccount> ownerQuery = new LambdaQueryWrapper<>();
+            ownerQuery.eq(XianyuAccount::getUnb, unb).ne(XianyuAccount::getId, accountId).last("LIMIT 1");
+            XianyuAccount otherOwner = accountMapper.selectOne(ownerQuery);
+            if (otherOwner != null) {
+                throw new BusinessException("该闲鱼账号已存在，请勿重复绑定");
+            }
+
             account.setUnb(unb);
             account.setUpdatedTime(getCurrentTimeString());
             accountMapper.updateById(account);
-            log.info("更新账号UNB成功: accountId={}, unb={}", accountId, unb);
 
             // 2. 提取_m_h5_tk
-            String mH5Tk = extractMH5TkFromCookie(cookieText);
+            String mH5Tk = parsedCookies.get("_m_h5_tk");
 
             // 3. 查询现有Cookie
             LambdaQueryWrapper<XianyuCookie> cookieQuery = new LambdaQueryWrapper<>();
-            cookieQuery.eq(XianyuCookie::getXianyuAccountId, accountId);
+            cookieQuery.eq(XianyuCookie::getXianyuAccountId, accountId)
+                    .orderByDesc(XianyuCookie::getCreatedTime)
+                    .last("LIMIT 1");
             XianyuCookie cookie = cookieMapper.selectOne(cookieQuery);
 
             if (cookie != null) {
                 // 更新现有Cookie
-                cookie.setCookieText(cookieText);
-                cookie.setMH5Tk(mH5Tk);
-                cookie.setCookieStatus(1);
-                cookie.setExpireTime(getFutureTimeString(30));
-                cookie.setUpdatedTime(getCurrentTimeString());
-                cookieMapper.updateById(cookie);
+                cookieMapper.update(null, new LambdaUpdateWrapper<XianyuCookie>()
+                        .eq(XianyuCookie::getId, cookie.getId())
+                        .set(XianyuCookie::getCookieText, cookieText)
+                        .set(XianyuCookie::getMH5Tk, mH5Tk)
+                        .set(XianyuCookie::getCookieStatus, 1)
+                        .set(XianyuCookie::getWebsocketToken, null)
+                        .set(XianyuCookie::getTokenExpireTime, 0L)
+                        .set(XianyuCookie::getExpireTime, getFutureTimeString(30))
+                        .set(XianyuCookie::getUpdatedTime, getCurrentTimeString()));
                 log.info("更新Cookie成功: accountId={}", accountId);
             } else {
                 // 创建新Cookie
@@ -544,6 +730,8 @@ public class AccountServiceImpl implements AccountService {
                 cookie.setCookieText(cookieText);
                 cookie.setMH5Tk(mH5Tk);
                 cookie.setCookieStatus(1);
+                cookie.setWebsocketToken(null);
+                cookie.setTokenExpireTime(0L);
                 cookie.setExpireTime(getFutureTimeString(30));
                 cookie.setCreatedTime(getCurrentTimeString());
                 cookie.setUpdatedTime(getCurrentTimeString());
@@ -551,12 +739,42 @@ public class AccountServiceImpl implements AccountService {
                 log.info("创建Cookie成功: accountId={}", accountId);
             }
 
+            if (account.getStatus() != null && account.getStatus() == -2) {
+                account.setStatus(1);
+                account.setUpdatedTime(getCurrentTimeString());
+                accountMapper.updateById(account);
+            }
+            webSocketTokenService.clearCaptchaWait(accountId);
+            if (mH5Tk != null && !mH5Tk.isBlank()) {
+                riskGuardService.clearRiskStateManually(accountId, "管理员手动更新有效Cookie");
+            }
+
             return true;
 
+        } catch (BusinessException e) {
+            throw e;
         } catch (Exception e) {
-            log.error("更新账号Cookie失败: accountId={}, unb={}", accountId, unb, e);
-            return false;
+            log.error("更新账号Cookie失败: accountId={}", accountId, e);
+            throw new BusinessException("更新账号Cookie失败", e);
         }
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public boolean updateAccountAutoConnect(Long accountId, Integer autoConnect) {
+        if (accountId == null || accountId <= 0) {
+            throw new BusinessException("账号ID无效");
+        }
+        if (autoConnect == null || (autoConnect != 0 && autoConnect != 1)) {
+            throw new BusinessException("autoConnect只能为0或1");
+        }
+        XianyuAccount account = accountMapper.selectById(accountId);
+        if (account == null) {
+            throw new BusinessException("账号不存在");
+        }
+        account.setAutoConnect(autoConnect);
+        account.setUpdatedTime(getCurrentTimeString());
+        return accountMapper.updateById(account) > 0;
     }
     
     @Override

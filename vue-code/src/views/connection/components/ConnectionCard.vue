@@ -11,8 +11,10 @@ import IconWs from '@/components/icons/IconWs.vue'
 interface ConnectionInfo {
   connected?: boolean
   status?: string
-  cookieStatus?: number
+  cookieStatus?: number | null
   tokenExpireTime?: number
+  riskLevel?: string
+  riskReason?: string | null
 }
 
 interface Props {
@@ -43,21 +45,21 @@ onUnmounted(() => {
   window.removeEventListener('resize', checkScreenSize)
 })
 
-const getCookieColor = (status?: number) => {
+const getCookieColor = (status?: number | null) => {
   if (status === 1) return 'var(--c-success)'
   if (status === 2) return 'var(--c-warning)'
   if (status === 3) return 'var(--c-danger)'
   return 'var(--c-text-3)'
 }
 
-const getCookieBg = (status?: number) => {
+const getCookieBg = (status?: number | null) => {
   if (status === 1) return 'rgba(48,209,88,.2)'
   if (status === 2) return 'rgba(255,159,10,.18)'
   if (status === 3) return 'rgba(255,69,58,.15)'
   return 'rgba(120,120,128,.12)'
 }
 
-const getCookieText = (status?: number) => {
+const getCookieText = (status?: number | null) => {
   if (status === 1) return '有效'
   if (status === 2) return '过期'
   if (status === 3) return '失效'
@@ -78,6 +80,15 @@ const getWsText = (info?: ConnectionInfo) => {
   if (!info) return '未检测'
   return info.connected ? '已连接' : '未连接'
 }
+
+const getRiskText = (level?: string) => {
+  if (level === 'RISK_BLOCKED') return '风控拦截'
+  if (level === 'COOLDOWN') return '冷却中'
+  return ''
+}
+
+const getRiskColor = (level?: string) => level === 'RISK_BLOCKED' ? '#c62828' : '#9a5a00'
+const getRiskBg = (level?: string) => level === 'RISK_BLOCKED' ? 'rgba(255,69,58,.15)' : 'rgba(255,159,10,.18)'
 </script>
 
 <template>
@@ -127,6 +138,24 @@ const getWsText = (info?: ConnectionInfo) => {
             {{ getWsText(connections.get(Number(account.id))) }}
           </span>
         </div>
+        <div
+          v-if="connections.get(Number(account.id))?.riskLevel && connections.get(Number(account.id))?.riskLevel !== 'NORMAL'"
+          class="conn-card__row"
+        >
+          <span class="conn-card__label">风控状态</span>
+          <span
+            class="conn-card__badge conn-card__risk-badge"
+            :title="connections.get(Number(account.id))?.riskReason || ''"
+            :style="{
+              color: getRiskColor(connections.get(Number(account.id))?.riskLevel),
+              background: getRiskBg(connections.get(Number(account.id))?.riskLevel)
+            }"
+          >{{ getRiskText(connections.get(Number(account.id))?.riskLevel) }}</span>
+        </div>
+        <p
+          v-if="connections.get(Number(account.id))?.riskLevel === 'RISK_BLOCKED' && connections.get(Number(account.id))?.riskReason"
+          class="conn-card__risk-reason"
+        >{{ connections.get(Number(account.id))?.riskReason }}</p>
         <div class="conn-card__row">
           <div class="conn-card__label-icon"><IconClock /></div>
           <span class="conn-card__label">创建</span>
@@ -186,7 +215,20 @@ const getWsText = (info?: ConnectionInfo) => {
           <IconWs />
           {{ getWsText(connections.get(Number(account.id))) }}
         </span>
+        <span
+          v-if="connections.get(Number(account.id))?.riskLevel && connections.get(Number(account.id))?.riskLevel !== 'NORMAL'"
+          class="grid-card__tag grid-card__risk-tag"
+          :title="connections.get(Number(account.id))?.riskReason || ''"
+          :style="{
+            color: getRiskColor(connections.get(Number(account.id))?.riskLevel),
+            background: getRiskBg(connections.get(Number(account.id))?.riskLevel)
+          }"
+        >{{ getRiskText(connections.get(Number(account.id))?.riskLevel) }}</span>
       </div>
+      <p
+        v-if="connections.get(Number(account.id))?.riskLevel === 'RISK_BLOCKED' && connections.get(Number(account.id))?.riskReason"
+        class="grid-card__risk-reason"
+      >{{ connections.get(Number(account.id))?.riskReason }}</p>
     </div>
 
     <!-- Empty State -->
@@ -377,6 +419,20 @@ const getWsText = (info?: ConnectionInfo) => {
   text-overflow: ellipsis;
   white-space: nowrap;
   text-align: right;
+}
+
+.conn-card__risk-badge,
+.grid-card__risk-tag {
+  font-weight: 700;
+}
+
+.conn-card__risk-reason,
+.grid-card__risk-reason {
+  margin: 2px 0 6px;
+  color: #a32620;
+  font-size: 11px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
 }
 
 .conn-card__footer {

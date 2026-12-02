@@ -49,4 +49,14 @@ public class XianyuGoodsOrder {
     private String totalPrice;
 
     private Integer buyNum;
+
+    /**
+     * 是否拼一刀/小刀订单：0-否，1-是
+     */
+    private Integer isBargain;
+
+    /**
+     * 拼一刀阶段状态：pending / free_shipping_running / free_shipping_succeeded / free_shipping_failed / ready
+     */
+    private String bargainStage;
 }

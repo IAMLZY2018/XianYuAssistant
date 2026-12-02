@@ -23,9 +23,10 @@ public class GoodsSkuPropertyServiceImpl implements GoodsSkuPropertyService {
     private static final DateTimeFormatter FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
     @Override
-    public List<XianyuGoodsSkuProperty> listByXyGoodsId(String xyGoodsId) {
+    public List<XianyuGoodsSkuProperty> listByAccountIdAndXyGoodsId(Long accountId, String xyGoodsId) {
         LambdaQueryWrapper<XianyuGoodsSkuProperty> wrapper = new LambdaQueryWrapper<>();
-        wrapper.eq(XianyuGoodsSkuProperty::getXyGoodsId, xyGoodsId);
+        wrapper.eq(XianyuGoodsSkuProperty::getXianyuAccountId, accountId)
+                .eq(XianyuGoodsSkuProperty::getXyGoodsId, xyGoodsId);
         wrapper.orderByAsc(XianyuGoodsSkuProperty::getPropertySortOrder);
         wrapper.orderByAsc(XianyuGoodsSkuProperty::getValueSortOrder);
         return mapper.selectList(wrapper);
@@ -34,7 +35,7 @@ public class GoodsSkuPropertyServiceImpl implements GoodsSkuPropertyService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public void saveProperties(String xyGoodsId, Long xianyuAccountId, List<XianyuGoodsSkuProperty> propertyList) {
-        deleteByXyGoodsId(xyGoodsId);
+        deleteByAccountIdAndXyGoodsId(xianyuAccountId, xyGoodsId);
         String now = LocalDateTime.now().format(FORMATTER);
         for (XianyuGoodsSkuProperty prop : propertyList) {
             prop.setXyGoodsId(xyGoodsId);
@@ -48,9 +49,10 @@ public class GoodsSkuPropertyServiceImpl implements GoodsSkuPropertyService {
 
     @Override
     @Transactional(rollbackFor = Exception.class)
-    public void deleteByXyGoodsId(String xyGoodsId) {
+    public void deleteByAccountIdAndXyGoodsId(Long accountId, String xyGoodsId) {
         LambdaQueryWrapper<XianyuGoodsSkuProperty> wrapper = new LambdaQueryWrapper<>();
-        wrapper.eq(XianyuGoodsSkuProperty::getXyGoodsId, xyGoodsId);
+        wrapper.eq(XianyuGoodsSkuProperty::getXianyuAccountId, accountId)
+                .eq(XianyuGoodsSkuProperty::getXyGoodsId, xyGoodsId);
         mapper.delete(wrapper);
     }
 }

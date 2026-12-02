@@ -73,7 +73,9 @@ export interface Message {
 export interface QRLoginSession {
   sessionId: string
   qrCodeUrl: string
-  status: 'pending' | 'scanned' | 'confirmed' | 'expired'
+  status: 'pending' | 'scanned' | 'confirmed' | 'expired' | 'unb_mismatch' | 'error' | 'not_found' | 'verification_required'
+  message?: string
+  accountId?: number
 }
 
 // 自动发货配置

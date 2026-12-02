@@ -10,19 +10,19 @@ public interface KeywordReplyService {
 
     KeywordReplyRuleBO addRule(Long accountId, String xyGoodsId, String keyword);
 
-    void deleteRule(Long ruleId);
+    void deleteRule(Long accountId, Long ruleId);
 
-    void updateKeyword(Long ruleId, String keyword);
+    void updateKeyword(Long accountId, Long ruleId, String keyword);
 
-    void updateMatchMode(Long ruleId, Integer matchMode);
+    void updateMatchMode(Long accountId, Long ruleId, Integer matchMode);
 
     KeywordReplyRuleBO ensureFallbackRule(Long accountId, String xyGoodsId);
 
-    KeywordReplyRuleBO.KeywordReplyContentBO addContent(Long ruleId, String replyText, String replyImageUrl);
+    KeywordReplyRuleBO.KeywordReplyContentBO addContent(Long accountId, Long ruleId, String replyText, String replyImageUrl);
 
-    void updateContent(Long contentId, String replyText, String replyImageUrl);
+    void updateContent(Long accountId, Long contentId, String replyText, String replyImageUrl);
 
-    void deleteContent(Long contentId);
+    void deleteContent(Long accountId, Long contentId);
 
     List<KeywordReplyRuleBO> matchKeyword(Long accountId, String xyGoodsId, String message);
 

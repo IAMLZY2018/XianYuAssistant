@@ -2,6 +2,7 @@
 import { ref, onMounted } from 'vue'
 import { checkUserExists, login, register } from '@/api/auth'
 import { setAuthToken, isLoggedIn } from '@/utils/request'
+import { toast } from '@/utils/toast'
 
 // 'checking' -> 'login' -> 'register'
 const mode = ref<'checking' | 'login' | 'register'>('checking')
@@ -59,7 +60,10 @@ async function handleLogin() {
 async function handleRegister() {
   if (!username.value.trim()) return
   if (!password.value) return
-  if (password.value !== confirmPassword.value) return
+  if (password.value !== confirmPassword.value) {
+    toast.warning('两次密码不一致')
+    return
+  }
   if (username.value.trim().length < 3) return
   if (password.value.length < 6) return
   loading.value = true

@@ -14,6 +14,7 @@ import com.feijimiao.xianyuassistant.controller.dto.ManualAddAccountReqDTO;
 import com.feijimiao.xianyuassistant.controller.dto.UpdateAccountReqDTO;
 import com.feijimiao.xianyuassistant.controller.dto.UpdateAccountRespDTO;
 import com.feijimiao.xianyuassistant.service.AccountService;
+import com.feijimiao.xianyuassistant.utils.AccountDisplayNameUtils;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.*;
@@ -34,6 +35,9 @@ public class AccountController {
     
     @Autowired
     private AccountService accountService;
+
+    @Autowired
+    private AccountDisplayNameUtils accountDisplayNameUtils;
 
     /**
      * 获取账号列表
@@ -62,12 +66,28 @@ public class AccountController {
             if (reqDTO.getCookie() == null || reqDTO.getCookie().isEmpty()) {
                 return ResultObject.failed("Cookie不能为空");
             }
+            if (reqDTO.getAccountNote() != null && reqDTO.getAccountNote().length() > 100) {
+                return ResultObject.failed("账号备注不能超过100个字符");
+            }
+            if (reqDTO.getAutoConnect() != null && reqDTO.getAutoConnect() != 0 && reqDTO.getAutoConnect() != 1) {
+                return ResultObject.failed("autoConnect只能为0或1");
+            }
+            String unb = reqDTO.getUnb();
+            if (unb == null || unb.isBlank()) {
+                unb = extractUnbFromCookie(reqDTO.getCookie());
+            }
+            if (unb == null || unb.isBlank()) {
+                return ResultObject.failed("无法从Cookie中提取UNB信息");
+            }
             
             Long accountId = accountService.saveAccountAndCookie(
                     reqDTO.getAccountNote(),
-                    reqDTO.getUnb(),
+                    unb,
                     reqDTO.getCookie()
             );
+            if (reqDTO.getAutoConnect() != null) {
+                accountService.updateAccountAutoConnect(accountId, reqDTO.getAutoConnect());
+            }
             
             AddAccountRespDTO respDTO = new AddAccountRespDTO();
             respDTO.setAccountId(accountId);
@@ -150,8 +170,14 @@ public class AccountController {
         try {
             log.info("更新账号请求: accountId={}", reqDTO.getAccountId());
             
-            if (reqDTO.getAccountId() == null) {
+            if (reqDTO.getAccountId() == null || reqDTO.getAccountId() <= 0) {
                 return ResultObject.failed("账号ID不能为空");
+            }
+            if (reqDTO.getAccountNote() != null && reqDTO.getAccountNote().length() > 100) {
+                return ResultObject.failed("账号备注不能超过100个字符");
+            }
+            if (reqDTO.getAutoConnect() != null && reqDTO.getAutoConnect() != 0 && reqDTO.getAutoConnect() != 1) {
+                return ResultObject.failed("autoConnect只能为0或1");
             }
             
             XianyuAccount account = accountMapper.selectById(reqDTO.getAccountId());
@@ -159,12 +185,24 @@ public class AccountController {
                 return ResultObject.failed("账号不存在");
             }
             
-            // 只更新账号备注
+            // 只更新备注字段；备注缓存仅在数据库更新后同步。
             if (reqDTO.getAccountNote() != null) {
                 account.setAccountNote(reqDTO.getAccountNote());
             }
             
             accountMapper.updateById(account);
+
+            if (reqDTO.getAccountNote() != null) {
+                if (reqDTO.getAccountNote().isBlank()) {
+                    accountDisplayNameUtils.clearCache(account.getId());
+                } else {
+                    accountDisplayNameUtils.updateCache(account.getId(), reqDTO.getAccountNote());
+                }
+            }
+
+            if (reqDTO.getAutoConnect() != null) {
+                accountService.updateAccountAutoConnect(reqDTO.getAccountId(), reqDTO.getAutoConnect());
+            }
             
             // 不再更新Cookie和UNB
             

@@ -65,6 +65,11 @@ public class XianyuGoodsAutoDeliveryConfig {
     private Integer autoConfirmShipment;
 
     /**
+     * 拼一刀自动免拼开关：0-关闭，1-开启
+     */
+    private Integer autoBargainFreeShipping;
+
+    /**
      * 自动回复延时秒数（RAG回复延时）
      */
     private Integer ragDelaySeconds;

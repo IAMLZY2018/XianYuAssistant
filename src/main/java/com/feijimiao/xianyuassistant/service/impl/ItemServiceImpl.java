@@ -403,10 +403,25 @@ public class ItemServiceImpl implements ItemService {
     @Override
     public ResultObject<ItemDetailRespDTO> getItemDetail(ItemDetailReqDTO reqDTO) {
         try {
-            log.info("获取商品详情: xyGoodId={}, cookieId={}", reqDTO.getXyGoodId(), reqDTO.getCookieId());
+            if (reqDTO.getXyGoodId() == null || reqDTO.getXyGoodId().isBlank()) {
+                return ResultObject.validateFailed("商品ID不能为空");
+            }
+
+            log.info("获取商品详情: xyGoodId={}, xianyuAccountId={}, cookieId={}",
+                    reqDTO.getXyGoodId(), reqDTO.getXianyuAccountId(), reqDTO.getCookieId());
+
+            Long accountId = null;
+            if (reqDTO.getXianyuAccountId() != null && reqDTO.getXianyuAccountId() > 0) {
+                accountId = reqDTO.getXianyuAccountId();
+            } else if (reqDTO.getCookieId() != null && !reqDTO.getCookieId().isBlank()) {
+                accountId = getAccountIdFromCookieId(reqDTO.getCookieId());
+            }
+            if (accountId == null || accountId <= 0) {
+                return ResultObject.validateFailed("账号ID不能为空或账号不存在");
+            }
             
             // 1. 从数据库获取商品基本信息
-            XianyuGoodsInfo item = goodsInfoService.getByXyGoodId(reqDTO.getXyGoodId());
+            XianyuGoodsInfo item = goodsInfoService.getByAccountIdAndXyGoodId(accountId, reqDTO.getXyGoodId());
             
             if (item == null) {
                 return ResultObject.failed("商品不存在");
@@ -446,13 +461,17 @@ public class ItemServiceImpl implements ItemService {
                     }
                 }
                 
+                if (cookieIdToUse == null || cookieIdToUse.isBlank()) {
+                    cookieIdToUse = String.valueOf(accountId);
+                }
+
                 // 3.2 调用API获取详情
                 try {
-                    String detailInfo = fetchItemDetailFromApi(reqDTO.getXyGoodId(), cookieIdToUse);
+                    String detailInfo = fetchItemDetailFromApi(reqDTO.getXyGoodId(), accountId, cookieIdToUse);
                     
                     if (detailInfo != null && !detailInfo.isEmpty()) {
                         // 更新数据库中的详情信息
-                        goodsInfoService.updateDetailInfo(reqDTO.getXyGoodId(), detailInfo);
+                        goodsInfoService.updateDetailInfo(accountId, reqDTO.getXyGoodId(), detailInfo);
                         item.setDetailInfo(detailInfo);
                         log.info("商品详情已更新: xyGoodId={}", reqDTO.getXyGoodId());
                     } else {
@@ -534,12 +553,12 @@ public class ItemServiceImpl implements ItemService {
      * @param cookieId Cookie ID
      * @return 商品详情JSON字符串
      */
-    private String fetchItemDetailFromApi(String itemId, String cookieId) {
+    private String fetchItemDetailFromApi(String itemId, Long accountId, String cookieId) {
         try {
             log.info("开始获取商品详情: itemId={}, cookieId={}", itemId, cookieId);
             
             // 1. 检查缓存：如果数据库中已有详情且在24小时内，直接返回
-            XianyuGoodsInfo cachedItem = goodsInfoService.getByXyGoodId(itemId);
+            XianyuGoodsInfo cachedItem = goodsInfoService.getByAccountIdAndXyGoodId(accountId, itemId);
             if (cachedItem != null && cachedItem.getDetailInfo() != null && !cachedItem.getDetailInfo().isEmpty()) {
                 // 检查更新时间是否在24小时内
                 if (isDetailInfoFresh(cachedItem.getUpdatedTime())) {
@@ -562,7 +581,7 @@ public class ItemServiceImpl implements ItemService {
             log.info("Cookie获取成功，准备调用API: itemId={}", itemId);
             
             // 3. 首选方式：通过闲鱼API获取商品详情
-            String detailJson = fetchDetailFromApi(itemId, cookiesStr);
+            String detailJson = fetchDetailFromApi(itemId, accountId, cookiesStr);
             
             if (detailJson != null && !detailJson.isEmpty()) {
                 log.info("通过API获取商品详情成功: itemId={}, 详情长度={}", itemId, detailJson.length());
@@ -594,7 +613,7 @@ public class ItemServiceImpl implements ItemService {
      * @param cookiesStr Cookie字符串
      * @return 商品详情JSON字符串
      */
-    private String fetchDetailFromApi(String itemId, String cookiesStr) {
+    private String fetchDetailFromApi(String itemId, Long accountId, String cookiesStr) {
         try {
             log.info("调用闲鱼API获取商品详情: itemId={}", itemId);
             
@@ -649,10 +668,8 @@ public class ItemServiceImpl implements ItemService {
             
             List<XianyuGoodsSku> skuList = ItemDetailUtils.extractSkuList(detailJson);
             if (!skuList.isEmpty()) {
-                XianyuGoodsInfo goodsInfo = goodsInfoService.getByXyGoodId(itemId);
-                Long accountId = goodsInfo != null ? goodsInfo.getXianyuAccountId() : null;
                 goodsSkuService.saveSkus(itemId, accountId, skuList);
-                goodsInfoService.updateSkuCount(itemId, skuList.size());
+                goodsInfoService.updateSkuCount(accountId, itemId, skuList.size());
                 List<XianyuGoodsSkuProperty> propertyList = ItemDetailUtils.extractSkuPropertyList(detailJson);
                 if (!propertyList.isEmpty()) {
                     goodsSkuPropertyService.saveProperties(itemId, accountId, propertyList);

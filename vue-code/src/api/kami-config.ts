@@ -37,6 +37,7 @@ export interface SaveKamiConfigReq {
 }
 
 export interface QueryKamiItemsReq {
+  xianyuAccountId: number;
   kamiConfigId: number;
   status?: number;
   keyword?: string;
@@ -58,23 +59,23 @@ export function getKamiConfigsByAccountId(xianyuAccountId: number) {
   });
 }
 
-export function getKamiConfigById(id: number) {
+export function getKamiConfigById(id: number, xianyuAccountId: number) {
   return request<KamiConfig>({
     url: '/kami-config/detail',
     method: 'POST',
-    params: { id }
+    params: { id, xianyuAccountId }
   });
 }
 
-export function deleteKamiConfig(id: number) {
+export function deleteKamiConfig(id: number, xianyuAccountId: number) {
   return request({
     url: '/kami-config/delete',
     method: 'POST',
-    params: { id }
+    params: { id, xianyuAccountId }
   });
 }
 
-export function addKamiItem(data: { kamiConfigId: number; kamiContent: string }) {
+export function addKamiItem(data: { xianyuAccountId: number; kamiConfigId: number; kamiContent: string }) {
   return request<KamiItem>({
     url: '/kami-config/item/add',
     method: 'POST',
@@ -82,7 +83,7 @@ export function addKamiItem(data: { kamiConfigId: number; kamiContent: string })
   });
 }
 
-export function batchImportKamiItems(data: { kamiConfigId: number; kamiContents: string }) {
+export function batchImportKamiItems(data: { xianyuAccountId: number; kamiConfigId: number; kamiContents: string }) {
   return request<number>({
     url: '/kami-config/item/batchImport',
     method: 'POST',
@@ -90,11 +91,11 @@ export function batchImportKamiItems(data: { kamiConfigId: number; kamiContents:
   });
 }
 
-export function getKamiItemsByConfigId(kamiConfigId: number) {
+export function getKamiItemsByConfigId(kamiConfigId: number, xianyuAccountId: number) {
   return request<KamiItem[]>({
     url: '/kami-config/item/list',
     method: 'POST',
-    params: { kamiConfigId }
+    params: { kamiConfigId, xianyuAccountId }
   });
 }
 
@@ -106,23 +107,23 @@ export function queryKamiItems(data: QueryKamiItemsReq) {
   });
 }
 
-export function deleteKamiItem(id: number) {
+export function deleteKamiItem(id: number, xianyuAccountId: number) {
   return request({
     url: '/kami-config/item/delete',
     method: 'POST',
-    params: { id }
+    params: { id, xianyuAccountId }
   });
 }
 
-export function resetKamiItem(id: number) {
+export function resetKamiItem(id: number, xianyuAccountId: number) {
   return request({
     url: '/kami-config/item/reset',
     method: 'POST',
-    params: { id }
+    params: { id, xianyuAccountId }
   });
 }
 
-export function exportKamiItems(data: { kamiConfigId: number; includeUnused: boolean; includeUsed: boolean }) {
+export function exportKamiItems(data: { xianyuAccountId: number; kamiConfigId: number; includeUnused: boolean; includeUsed: boolean }) {
   return request<KamiItem[]>({
     url: '/kami-config/item/export',
     method: 'POST',

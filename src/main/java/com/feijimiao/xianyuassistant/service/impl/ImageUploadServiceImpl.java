@@ -192,7 +192,7 @@ public class ImageUploadServiceImpl implements ImageUploadService {
                     .uri(URI.create(UPLOAD_URL))
                     .header("Cookie", cookie)
                     .header("Referer", "https://www.goofish.com/")
-                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+                    .header("User-Agent", com.feijimiao.xianyuassistant.config.BrowserFingerprintProvider.userAgent())
                     .header("Content-Type", "multipart/form-data; boundary=" + boundary)
                     .header("x-requested-with", "XMLHttpRequest")
                     .header("Accept", "application/json, text/javascript, */*; q=0.01")
@@ -204,7 +204,7 @@ public class ImageUploadServiceImpl implements ImageUploadService {
             
             if (response.statusCode() == 200) {
                 String responseBody = response.body();
-                log.debug("上传响应: {}", responseBody);
+                log.debug("上传响应已收到，长度={}", responseBody == null ? 0 : responseBody.length());
                 
                 return parseUploadResponse(responseBody);
             } else if (response.statusCode() == 302 || response.statusCode() == 301) {
@@ -256,7 +256,7 @@ public class ImageUploadServiceImpl implements ImageUploadService {
                 return root.get("data").get("fileUrl").asText();
             }
             
-            log.error("无法从响应中提取图片URL: {}", responseBody);
+            log.error("无法从上传响应中提取图片URL，响应长度={}", responseBody == null ? 0 : responseBody.length());
             return null;
             
         } catch (Exception e) {
@@ -269,7 +269,7 @@ public class ImageUploadServiceImpl implements ImageUploadService {
         try {
             HttpRequest request = HttpRequest.newBuilder()
                     .uri(URI.create(imageUrl))
-                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+                    .header("User-Agent", com.feijimiao.xianyuassistant.config.BrowserFingerprintProvider.userAgent())
                     .GET()
                     .timeout(Duration.ofSeconds(30))
                     .build();

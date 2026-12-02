@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS xianyu_account (
     unb VARCHAR(100),                             -- UNB标识
     device_id VARCHAR(100),                       -- 设备ID（UUID格式-用户ID，用于WebSocket连接）
     status TINYINT DEFAULT 1,                     -- 账号状态 1:正常 -1:需要手机号验证
+    auto_connect TINYINT DEFAULT 1,               -- 服务重启后是否自动连接
     created_time DATETIME DEFAULT (datetime('now', 'localtime')),  -- 创建时间
     updated_time DATETIME DEFAULT (datetime('now', 'localtime'))   -- 更新时间
 );
@@ -71,6 +72,10 @@ CREATE INDEX IF NOT EXISTS idx_account_unb ON xianyu_account(unb);
 CREATE INDEX IF NOT EXISTS idx_cookie_account_id ON xianyu_cookie(xianyu_account_id);
 CREATE INDEX IF NOT EXISTS idx_cookie_status ON xianyu_cookie(cookie_status);
 CREATE INDEX IF NOT EXISTS idx_token_expire_time ON xianyu_cookie(token_expire_time);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_cookie_account_id_unique
+ON xianyu_cookie(xianyu_account_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_account_unb_unique
+ON xianyu_account(unb) WHERE unb IS NOT NULL AND TRIM(unb) != '';
 
 -- 创建更新时间触发器（SQLite不支持ON UPDATE CURRENT_TIMESTAMP，需要用触发器）
 -- 注意：触发器使用特殊分隔符 $$
@@ -206,6 +211,7 @@ CREATE TABLE IF NOT EXISTS xianyu_goods_auto_delivery_config (
     kami_delivery_template TEXT,                      -- 卡密发货文案模板，使用{kmKey}占位符替换卡密内容
     auto_delivery_image_url TEXT,                     -- 自动发货图片URL
     auto_confirm_shipment TINYINT DEFAULT 0,          -- 自动确认发货开关：0-关闭，1-开启
+    auto_bargain_free_shipping TINYINT DEFAULT 0,     -- 拼一刀自动免拼开关：0-关闭，1-开启
     rag_delay_seconds INTEGER DEFAULT 15,             -- 自动回复延时秒数（RAG回复延时）
     create_time DATETIME DEFAULT (datetime('now', 'localtime')),   -- 创建时间
     update_time DATETIME DEFAULT (datetime('now', 'localtime')),   -- 更新时间
@@ -248,6 +254,8 @@ CREATE TABLE IF NOT EXISTS xianyu_goods_order (
     consign_time VARCHAR(50),                        -- 发货时间
     total_price VARCHAR(20),                         -- 订单金额
     buy_num INTEGER,                                 -- 购买数量
+    is_bargain TINYINT DEFAULT 0,                    -- 是否拼一刀/小刀订单：0-否，1-是
+    bargain_stage VARCHAR(32),                       -- 拼一刀阶段状态：pending/free_shipping_running/free_shipping_succeeded/free_shipping_failed/ready
     FOREIGN KEY (xianyu_account_id) REFERENCES xianyu_account(id)
 );
 
@@ -520,4 +528,66 @@ CREATE TABLE IF NOT EXISTS xianyu_human_intervention_record (
 
 CREATE INDEX IF NOT EXISTS idx_human_intervention_s_id ON xianyu_human_intervention_record(s_id);
 CREATE INDEX IF NOT EXISTS idx_human_intervention_end_time ON xianyu_human_intervention_record(end_time);
+
+-- 账号风控状态与事件审计表，独立追加以保持存量业务表结构不变
+CREATE TABLE IF NOT EXISTS xianyu_account_risk_state (
+    xianyu_account_id BIGINT PRIMARY KEY,
+    risk_level VARCHAR(30) NOT NULL DEFAULT 'NORMAL',
+    risk_code VARCHAR(100),
+    risk_reason VARCHAR(500),
+    captcha_url VARCHAR(1000),
+    cooldown_until VARCHAR(40),
+    session_cooldown_until VARCHAR(40),
+    consecutive_fail_count INTEGER NOT NULL DEFAULT 0,
+    daily_request_count INTEGER NOT NULL DEFAULT 0,
+    daily_request_date VARCHAR(10),
+    last_notice_time VARCHAR(40),
+    updated_time DATETIME DEFAULT (datetime('now', 'localtime')),
+    FOREIGN KEY (xianyu_account_id) REFERENCES xianyu_account(id)
+);
+
+CREATE TABLE IF NOT EXISTS xianyu_risk_control_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    xianyu_account_id BIGINT,
+    event_type VARCHAR(50) NOT NULL,
+    operation VARCHAR(100),
+    risk_code VARCHAR(100),
+    reason VARCHAR(500),
+    created_time DATETIME DEFAULT (datetime('now', 'localtime')),
+    FOREIGN KEY (xianyu_account_id) REFERENCES xianyu_account(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_risk_log_account_created ON xianyu_risk_control_log(xianyu_account_id, created_time);
+CREATE INDEX IF NOT EXISTS idx_risk_log_created ON xianyu_risk_control_log(created_time);
+
+-- 只有管理员明确启用时才会调用外置 Python Patchright 桥接
+INSERT OR IGNORE INTO xianyu_sys_setting (setting_key, setting_value, setting_desc)
+VALUES ('external_browser_bridge_enabled', '0', '是否启用Python Patchright外置浏览器兜底：0-关闭，1-开启');
+
+INSERT OR IGNORE INTO xianyu_sys_setting (setting_key, setting_value, setting_desc)
+VALUES ('external_browser_python_bin', 'python3', '外置Patchright脚本的Python可执行文件路径');
+
+CREATE TABLE IF NOT EXISTS xianyu_order_reconciliation (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    xianyu_account_id BIGINT NOT NULL,
+    order_id VARCHAR(100) NOT NULL,
+    kind VARCHAR(50) NOT NULL,
+    status VARCHAR(30) NOT NULL DEFAULT 'pending',
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    resolve_note VARCHAR(500),
+    created_time DATETIME DEFAULT (datetime('now', 'localtime')),
+    updated_time DATETIME DEFAULT (datetime('now', 'localtime')),
+    FOREIGN KEY (xianyu_account_id) REFERENCES xianyu_account(id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_order_recon_unique ON xianyu_order_reconciliation(xianyu_account_id, order_id, kind);
+CREATE INDEX IF NOT EXISTS idx_order_recon_status ON xianyu_order_reconciliation(status);
+
+CREATE INDEX IF NOT EXISTS idx_chat_message_account_sid_time
+ON xianyu_chat_message(xianyu_account_id, s_id, message_time DESC);
+CREATE INDEX IF NOT EXISTS idx_goods_order_account_order
+ON xianyu_goods_order(xianyu_account_id, order_id);
+CREATE INDEX IF NOT EXISTS idx_goods_account_xy_good
+ON xianyu_goods(xianyu_account_id, xy_good_id);
 

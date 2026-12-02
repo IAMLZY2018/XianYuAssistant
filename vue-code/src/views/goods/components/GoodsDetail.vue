@@ -106,10 +106,10 @@ const getStatusBg = (status: number) => {
 
 // 加载商品详情
 const loadDetail = async () => {
-  if (!props.goodsId) return
+  if (!props.goodsId || !props.accountId) return
   loading.value = true
   try {
-    const response = await getGoodsDetail(props.goodsId)
+    const response = await getGoodsDetail(props.goodsId, props.accountId)
     if (response.code === 0 || response.code === 200) {
       goodsDetail.value = response.data?.itemWithConfig || null
 
@@ -127,7 +127,8 @@ const loadDetail = async () => {
       currentImageIndex.value = 0
 
       try {
-        const skuRes = await getGoodsSkuDetail(props.goodsId)
+        if (!props.accountId) return
+        const skuRes = await getGoodsSkuDetail(props.accountId, props.goodsId)
         if (skuRes.code === 200 || skuRes.code === 0) {
           const rawSkuList = skuRes.data?.skuList || []
           const rawPropList = skuRes.data?.propertyList || []

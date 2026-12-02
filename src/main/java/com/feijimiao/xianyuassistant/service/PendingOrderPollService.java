@@ -2,6 +2,10 @@ package com.feijimiao.xianyuassistant.service;
 
 import com.feijimiao.xianyuassistant.entity.XianyuGoodsOrder;
 import com.feijimiao.xianyuassistant.mapper.XianyuGoodsOrderMapper;
+import com.feijimiao.xianyuassistant.service.AccountMtopPacer;
+import com.feijimiao.xianyuassistant.service.AccountRiskGuardService;
+import com.feijimiao.xianyuassistant.service.OrderDeliveryLockRegistry;
+import com.feijimiao.xianyuassistant.service.OrderReconciliationService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 
@@ -20,10 +24,23 @@ public class PendingOrderPollService {
     @Autowired
     private XianyuGoodsOrderMapper orderMapper;
 
+    @Autowired
+    private AccountMtopPacer accountMtopPacer;
+
+    @Autowired
+    private AccountRiskGuardService riskGuardService;
+
+    @Autowired
+    private OrderReconciliationService reconciliationService;
+
     @SuppressWarnings("unchecked")
     public int deliverPendingOrders(Long accountId) {
+        if (!riskGuardService.isOperationAllowed(accountId, "ORDER_POLL")) {
+            return 0;
+        }
+        accountMtopPacer.acquireSlotAndWait(String.valueOf(accountId), AccountMtopPacer.PacingTier.BACKGROUND);
         List<Map<String, Object>> pendingOrders = orderService.queryPendingOrders(accountId);
-        if (pendingOrders.isEmpty()) {
+        if (pendingOrders == null || pendingOrders.isEmpty()) {
             return 0;
         }
 
@@ -39,36 +56,41 @@ public class PendingOrderPollService {
 
                 if (orderId == null || !"待发货".equals(orderStatus)) continue;
 
-                XianyuGoodsOrder existing = orderMapper.selectByAccountIdAndOrderId(accountId, orderId);
-                if (existing != null && existing.getState() == 1) {
-                    continue;
-                }
-
                 String itemId = (String) commonData.get("itemId");
-                log.info("【账号{}】开始发货: orderId={}, itemId={}", accountId, orderId, itemId);
-
-                String result;
-                if (itemId != null && !itemId.isEmpty()) {
-                    result = orderService.consignDummyDeliveryWithConfig(accountId, itemId, orderId);
-                } else {
-                    result = orderService.consignDummyDelivery(accountId, orderId, null, null);
-                }
-                if (result != null) {
-                    log.info("【账号{}】凭证发货成功: orderId={}", accountId, orderId);
-                    if (existing != null) {
-                        orderMapper.updateStateAndContent(existing.getId(), 1, "凭证发货");
-                    } else {
-                        XianyuGoodsOrder record = buildOrderRecord(accountId, order);
-                        record.setContent("凭证发货");
-                        record.setState(1);
-                        record.setConfirmState(1);
-                        orderMapper.insert(record);
+                try (OrderDeliveryLockRegistry.LockLease ignored = OrderDeliveryLockRegistry.acquire(accountId, orderId)) {
+                    XianyuGoodsOrder existing = orderMapper.selectByAccountIdAndOrderId(accountId, orderId);
+                    if ((existing != null && Integer.valueOf(1).equals(existing.getState()))
+                            || reconciliationService.hasUncertainWsSend(accountId, orderId)) {
+                        continue;
                     }
-                    deliveryCount++;
-                } else {
-                    log.error("【账号{}】凭证发货失败: orderId={}", accountId, orderId);
-                    if (existing != null && existing.getState() != 1) {
-                        orderMapper.updateStateContentAndFailReason(existing.getId(), -1, null, "凭证发货失败");
+                    if (isBargainNotReadyForDelivery(existing)) {
+                        log.info("【账号{}】拼一刀订单尚未完成免拼或未收到待发货阶段，跳过兜底发货: orderId={}, stage={}",
+                                accountId, orderId, existing.getBargainStage());
+                        continue;
+                    }
+
+                    log.info("【账号{}】开始发货: orderId={}, itemId={}", accountId, orderId, itemId);
+                    accountMtopPacer.acquireSlotAndWait(String.valueOf(accountId), AccountMtopPacer.PacingTier.INTERACTIVE);
+                    String result = itemId != null && !itemId.isEmpty()
+                            ? orderService.consignDummyDeliveryWithConfig(accountId, itemId, orderId)
+                            : orderService.consignDummyDelivery(accountId, orderId, null, null);
+                    if (result != null) {
+                        log.info("【账号{}】凭证发货成功: orderId={}", accountId, orderId);
+                        if (existing != null) {
+                            orderMapper.updateStateAndContent(existing.getId(), 1, "凭证发货");
+                        } else {
+                            XianyuGoodsOrder record = buildOrderRecord(accountId, order);
+                            record.setContent("凭证发货");
+                            record.setState(1);
+                            record.setConfirmState(1);
+                            orderMapper.insert(record);
+                        }
+                        deliveryCount++;
+                    } else {
+                        log.error("【账号{}】凭证发货失败: orderId={}", accountId, orderId);
+                        if (existing != null) {
+                            orderMapper.updateStateContentAndFailReason(existing.getId(), -1, null, "凭证发货失败");
+                        }
                     }
                 }
             } catch (Exception e) {
@@ -91,7 +113,9 @@ public class PendingOrderPollService {
 
                 XianyuGoodsOrder existing = orderMapper.selectByAccountIdAndOrderId(accountId, orderId);
                 if (existing != null) {
-                    enrichFromDetailApi(accountId, orderId, existing);
+                    if (!isOrderDetailComplete(existing)) {
+                        enrichFromDetailApi(accountId, orderId, existing);
+                    }
                     continue;
                 }
 
@@ -99,7 +123,9 @@ public class PendingOrderPollService {
                 orderMapper.insert(record);
                 log.info("【账号{}】同步新订单到DB: orderId={}", accountId, orderId);
 
-                enrichFromDetailApi(accountId, orderId, null);
+                if (!isOrderDetailComplete(record)) {
+                    enrichFromDetailApi(accountId, orderId, record);
+                }
             } catch (Exception e) {
                 log.warn("【账号{}】同步订单异常: {}", accountId, e.getMessage());
             }
@@ -170,6 +196,10 @@ public class PendingOrderPollService {
     @SuppressWarnings("unchecked")
     private void enrichFromDetailApi(Long accountId, String orderId, XianyuGoodsOrder existing) {
         try {
+            if (existing != null && isOrderDetailComplete(existing)) {
+                return;
+            }
+            accountMtopPacer.acquireSlotAndWait(String.valueOf(accountId), AccountMtopPacer.PacingTier.BACKGROUND);
             Map<String, Object> detailMap = orderService.getOrderDetailMap(accountId, orderId);
             if (detailMap == null) return;
 
@@ -238,5 +268,20 @@ public class PendingOrderPollService {
         } catch (Exception e) {
             log.warn("【账号{}】补充订单详情异常: orderId={}", accountId, orderId, e);
         }
+    }
+
+    private boolean isOrderDetailComplete(XianyuGoodsOrder existing) {
+        return existing != null
+                && existing.getBuyerUserName() != null && !existing.getBuyerUserName().isBlank()
+                && existing.getPaySuccessTime() != null && !existing.getPaySuccessTime().isBlank()
+                && existing.getGoodsTitle() != null && !existing.getGoodsTitle().isBlank();
+    }
+
+    private boolean isBargainNotReadyForDelivery(XianyuGoodsOrder existing) {
+        if (existing == null || !Integer.valueOf(1).equals(existing.getIsBargain())) {
+            return false;
+        }
+        String stage = existing.getBargainStage();
+        return !"free_shipping_succeeded".equals(stage) && !"ready".equals(stage);
     }
 }

@@ -88,4 +88,19 @@ public class ChatMessageData {
      * 订单ID（从消息中解析）
      */
     private String orderId;
+
+    /**
+     * 交易卡片内层标题（如"我已小刀，待刀成"、"我已成功小刀，待发货"）
+     */
+    private String cardTitle;
+
+    /**
+     * 是否为系统消息（防止买家普通聊天文本误触发免拼或发货）
+     */
+    private Boolean systemMessage;
+
+    /**
+     * 交易卡片声明的买卖角色（seller / buyer / null）
+     */
+    private String orderRole;
 }

@@ -47,6 +47,8 @@ public interface EnhancedMessageSendService {
          * WebSocket未连接
          */
         NOT_CONNECTED,
+        /** ACK 未到达，结果不确定，不能安全重试。 */
+        ACK_TIMEOUT,
         
         /**
          * 重试次数耗尽

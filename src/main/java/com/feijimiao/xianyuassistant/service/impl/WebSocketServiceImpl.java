@@ -11,6 +11,7 @@ import com.feijimiao.xianyuassistant.utils.XianyuSignUtils;
 import com.feijimiao.xianyuassistant.websocket.WebSocketInitializer;
 import com.feijimiao.xianyuassistant.websocket.WebSocketMessageHandler;
 import com.feijimiao.xianyuassistant.websocket.XianyuWebSocketClient;
+import com.feijimiao.xianyuassistant.enums.WsSendStatus;
 import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -22,6 +23,12 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 
 /**
  * WebSocket服务实现类
@@ -36,12 +43,14 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class WebSocketServiceImpl implements WebSocketService {
 
     @Autowired
+    @Lazy
     private AccountService accountService;
     
     @Autowired
     private WebSocketMessageHandler messageHandler;
     
     @Autowired
+    @Lazy
     private WebSocketTokenService tokenService;
     
     @Autowired
@@ -70,13 +79,13 @@ public class WebSocketServiceImpl implements WebSocketService {
     private final Map<Long, XianyuWebSocketClient> webSocketClients = new ConcurrentHashMap<>();
     
     // 心跳定时器
-    private final ScheduledExecutorService heartbeatScheduler = Executors.newScheduledThreadPool(2);
+    private final ScheduledExecutorService heartbeatScheduler = Executors.newScheduledThreadPool(4);
     
     // 心跳任务
     private final Map<Long, ScheduledFuture<?>> heartbeatTasks = new ConcurrentHashMap<>();
     
     // Token刷新定时器
-    private final ScheduledExecutorService tokenRefreshScheduler = Executors.newScheduledThreadPool(1);
+    private final ScheduledExecutorService tokenRefreshScheduler = Executors.newScheduledThreadPool(2);
     
     // Token刷新任务
     private final Map<Long, ScheduledFuture<?>> tokenRefreshTasks = new ConcurrentHashMap<>();
@@ -97,7 +106,30 @@ public class WebSocketServiceImpl implements WebSocketService {
     private final Map<Long, Future<?>> reconnectTasks = new ConcurrentHashMap<>();
     
     // 重连执行器（参考Python的异步重连）
-    private final ScheduledExecutorService reconnectExecutor = Executors.newScheduledThreadPool(2);
+    private final ScheduledExecutorService reconnectExecutor = Executors.newScheduledThreadPool(
+            Math.max(4, Runtime.getRuntime().availableProcessors()));
+
+    private final ExecutorService startupExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread thread = new Thread(r, "account-startup");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private final Object startupTaskLock = new Object();
+    private final Object stopAllLock = new Object();
+    private volatile Future<?> startupTask;
+    private volatile boolean stoppingAll;
+    private final java.util.concurrent.atomic.AtomicLong stopAllGeneration = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.Set<Long> startsInFlight = ConcurrentHashMap.newKeySet();
+
+    private final ExecutorService wsMessageExecutor = new ThreadPoolExecutor(8, 16, 60, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(500), new ThreadPoolExecutor.CallerRunsPolicy());
+
+    private final ConcurrentHashMap<Long, ReentrantLock> accountLifecycleLocks = new ConcurrentHashMap<>();
+    private final java.util.Set<Long> stoppingAccounts = ConcurrentHashMap.newKeySet();
+
+    @Autowired
+    @Lazy
+    private com.feijimiao.xianyuassistant.service.AccountRiskGuardService riskGuardService;
     
     // 重连次数记录（参考Python的无限重连但有退避）
     private final Map<Long, AtomicInteger> reconnectAttemptCounts = new ConcurrentHashMap<>();
@@ -111,6 +143,18 @@ public class WebSocketServiceImpl implements WebSocketService {
     // 邮件通知最小间隔（10分钟）
     private static final long NOTIFY_INTERVAL_MS = 10 * 60 * 1000;
 
+    @Override
+    public boolean beginStopping(Long accountId) {
+        return accountId != null && accountId > 0 && stoppingAccounts.add(accountId);
+    }
+
+    @Override
+    public void endStopping(Long accountId) {
+        if (accountId != null) {
+            stoppingAccounts.remove(accountId);
+        }
+    }
+
     /**
      * 闲鱼WebSocket URL
      * 参考Python代码：wss://wss-goofish.dingtalk.com/
@@ -119,8 +163,36 @@ public class WebSocketServiceImpl implements WebSocketService {
 
     @Override
     public boolean startWebSocket(Long accountId) {
+        return startWebSocketForGeneration(accountId, stopAllGeneration.get());
+    }
+
+    private boolean startWebSocketForGeneration(Long accountId, long expectedGeneration) {
+        return withAccountLifecycleLock(accountId, () -> {
+            if (isFenced(expectedGeneration) || stoppingAccounts.contains(accountId)) {
+                log.info("账号启动被全局停机或删除栅栏拦截: accountId={}", accountId);
+                return false;
+            }
+            startsInFlight.add(accountId);
+            try {
+                return startWebSocketInternal(accountId);
+            } finally {
+                startsInFlight.remove(accountId);
+            }
+        });
+    }
+
+    boolean startWebSocketInternal(Long accountId) {
         try {
+            if (stoppingAll || stoppingAccounts.contains(accountId)) {
+                log.info("账号正在删除，拒绝启动WebSocket: accountId={}", accountId);
+                return false;
+            }
             log.info("启动WebSocket连接: accountId={}", accountId);
+
+            if (!riskGuardService.isOperationAllowed(accountId, "WS_CONNECT")) {
+                forceStopForRiskControl(accountId, "账号处于风控拦截状态");
+                return false;
+            }
 
             // 检查是否已经连接
             if (webSocketClients.containsKey(accountId)) {
@@ -182,12 +254,35 @@ public class WebSocketServiceImpl implements WebSocketService {
 
     @Override
     public boolean startWebSocketWithToken(Long accountId, String accessToken) {
+        long expectedGeneration = stopAllGeneration.get();
+        return withAccountLifecycleLock(accountId, () -> {
+            if (isFenced(expectedGeneration) || stoppingAccounts.contains(accountId)) {
+                return false;
+            }
+            startsInFlight.add(accountId);
+            try {
+                return startWebSocketWithTokenInternal(accountId, accessToken);
+            } finally {
+                startsInFlight.remove(accountId);
+            }
+        });
+    }
+
+    private boolean startWebSocketWithTokenInternal(Long accountId, String accessToken) {
         try {
+            if (stoppingAll || stoppingAccounts.contains(accountId)) {
+                log.info("账号正在删除，拒绝使用Token启动WebSocket: accountId={}", accountId);
+                return false;
+            }
             log.info("========== 使用手动Token启动WebSocket连接 ==========");
+            if (!riskGuardService.isOperationAllowed(accountId, "WS_CONNECT")) {
+                forceStopForRiskControl(accountId, "账号处于风控拦截状态");
+                return false;
+            }
             log.info("【账号{}】accountId={}", accountId, accountId);
             log.info("【账号{}】accessToken长度={}", accountId, accessToken != null ? accessToken.length() : 0);
-            log.info("【账号{}】accessToken前50字符={}", accountId, 
-                    accessToken != null && accessToken.length() > 50 ? accessToken.substring(0, 50) + "..." : accessToken);
+            log.info("【账号{}】手动Token已提供，长度={}", accountId,
+                    accessToken != null ? accessToken.length() : 0);
 
             // 检查是否已经连接
             if (webSocketClients.containsKey(accountId)) {
@@ -249,10 +344,11 @@ public class WebSocketServiceImpl implements WebSocketService {
      */
     private boolean connectWebSocket(Long accountId, String cookieStr, String deviceId, String accessToken, String unb) throws Exception {
         try {
+            final long connectionGeneration = stopAllGeneration.get();
             // 构建WebSocket请求头（参考Python的WEBSOCKET_HEADERS配置）
             Map<String, String> headers = new HashMap<>();
             headers.put("Cookie", cookieStr);
-            headers.put("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36");
+            headers.put("User-Agent", com.feijimiao.xianyuassistant.config.BrowserFingerprintProvider.userAgent());
             headers.put("Origin", "https://www.goofish.com");
             headers.put("Host", "wss-goofish.dingtalk.com");
             headers.put("Accept-Encoding", "gzip, deflate, br, zstd");
@@ -264,7 +360,8 @@ public class WebSocketServiceImpl implements WebSocketService {
 
             // 创建WebSocket客户端（参考Python的_create_websocket_connection）
             URI serverUri = new URI(WEBSOCKET_URL);
-            XianyuWebSocketClient client = new XianyuWebSocketClient(serverUri, headers, String.valueOf(accountId), displayNameUtils);
+            XianyuWebSocketClient client = new XianyuWebSocketClient(serverUri, headers,
+                    String.valueOf(accountId), displayNameUtils, wsMessageExecutor);
             
             // 设置当前用户ID（从Cookie的unb字段获取）
             client.setMyUserId(unb);
@@ -282,34 +379,18 @@ public class WebSocketServiceImpl implements WebSocketService {
             
             // 设置Token失效回调（自动重连）
             // 参考Python: Token失效时设置connection_restart_flag=True，关闭WebSocket触发重连
-            client.setOnTokenExpired(() -> {
-                log.warn("【账号{}】Token失效(401)，触发自动重连流程...", accountId);
-                try {
-                    // 参考Python: 设置连接重启标志
-                    connectionRestartFlags.put(accountId, true);
-                    
-                    // 停止当前连接
-                    stopWebSocket(accountId);
-                    
-                    // 清除旧Token
-                    tokenService.clearToken(accountId);
-                    
-                    // 重新启动连接（会自动刷新Token）
-                    log.info("【账号{}】重新启动WebSocket连接（自动刷新Token）", accountId);
-                    boolean success = startWebSocket(accountId);
-                    
-                    if (success) {
-                        log.info("【账号{}】✅ Token失效后自动重连成功", accountId);
-                    } else {
-                        log.error("【账号{}】❌ Token失效后自动重连失败，将通过重连机制继续尝试", accountId);
-                        // 参考Python: 失败后重连机制会继续尝试
-                    }
-                } catch (Exception e) {
-                    log.error("【账号{}】Token失效自动重连异常", accountId, e);
-                    // 参考Python: 异常后外层while True会继续重试
-                    scheduleReconnect(accountId, config.getReconnectDelay(), false);
+            client.setOnTokenExpired(() -> reconnectExecutor.execute(() -> {
+                if (isFenced(connectionGeneration)) {
+                    return;
                 }
-            });
+                log.warn("【账号{}】Token失效(401)，异步提交重连任务", accountId);
+                if (!riskGuardService.isOperationAllowed(accountId, "WS_CONNECT")) {
+                    forceStopForRiskControl(accountId, "Token失效时账号被风控拦截");
+                    return;
+                }
+                connectionRestartFlags.put(accountId, true);
+                refreshTokenAndReconnect(accountId, connectionGeneration);
+            }));
             
             // 设置心跳响应回调（更新心跳响应时间）
             client.setOnHeartbeatResponse(() -> {
@@ -324,12 +405,12 @@ public class WebSocketServiceImpl implements WebSocketService {
                 boolean isManualRestart = restartFlag != null && restartFlag;
                 
                 int delay = isManualRestart ? 0 : config.getReconnectDelay();
-                scheduleReconnect(accountId, delay, isManualRestart);
+                scheduleReconnect(accountId, delay, isManualRestart, connectionGeneration);
             });
 
             // 连接WebSocket（参考Python的connect方法）
             log.info("正在连接WebSocket: {}", WEBSOCKET_URL);
-            log.info("请求头: {}", headers);
+            log.info("请求头(敏感字段已脱敏): {}", com.feijimiao.xianyuassistant.utils.SensitiveMaskUtils.maskHeaders(headers));
             
             boolean connected = client.connectBlocking(10, TimeUnit.SECONDS);
             
@@ -394,8 +475,23 @@ public class WebSocketServiceImpl implements WebSocketService {
 
     @Override
     public boolean stopWebSocket(Long accountId) {
+        return withAccountLifecycleLock(accountId, () -> stopWebSocketInternal(accountId));
+    }
+
+    private boolean stopWebSocketInternal(Long accountId) {
         try {
             log.info("停止WebSocket连接: accountId={}", accountId);
+
+            Future<?> reconnectTask = reconnectTasks.remove(accountId);
+            if (reconnectTask != null) {
+                reconnectTask.cancel(false);
+            }
+            reconnectAttemptCounts.remove(accountId);
+            lastDisconnectNotifyTimes.remove(accountId);
+            lastHeartbeatResponseTimes.remove(accountId);
+            lastHeartbeatSendTimes.remove(accountId);
+            lastTokenRefreshTimes.remove(accountId);
+            connectionRestartFlags.remove(accountId);
 
             // 停止心跳任务
             stopHeartbeat(accountId);
@@ -439,14 +535,149 @@ public class WebSocketServiceImpl implements WebSocketService {
 
     @Override
     public void stopAllWebSockets() {
-        log.info("停止所有WebSocket连接");
-        
-        for (Long accountId : webSocketClients.keySet()) {
-            stopWebSocket(accountId);
+        synchronized (stopAllLock) {
+            stoppingAll = true;
+            long fenceGeneration = stopAllGeneration.incrementAndGet();
+            log.info("停止所有WebSocket连接并建立全局启动栅栏: generation={}", fenceGeneration);
+            synchronized (startupTaskLock) {
+                if (startupTask != null && !startupTask.isDone()) {
+                    startupTask.cancel(true);
+                }
+            }
+
+            java.util.Set<Long> accountIds = ConcurrentHashMap.newKeySet();
+            accountIds.addAll(webSocketClients.keySet());
+            accountIds.addAll(startsInFlight);
+            accountIds.addAll(reconnectTasks.keySet());
+            accountIds.addAll(tokenRefreshTasks.keySet());
+            try {
+                for (Long accountId : accountIds) {
+                    stopWebSocket(accountId);
+                }
+            } finally {
+                stoppingAll = false;
+            }
         }
-        
-        // 关闭心跳调度器
-        heartbeatScheduler.shutdown();
+    }
+
+    @Override
+    public Map<Long, Boolean> getAllConnectionStates() {
+        Map<Long, Boolean> states = new java.util.LinkedHashMap<>();
+        webSocketClients.forEach((accountId, client) -> states.put(accountId, client != null && client.isConnected()));
+        return states;
+    }
+
+    @Override
+    public void forceStopForRiskControl(Long accountId, String reason) {
+        if (accountId == null || accountId <= 0) {
+            return;
+        }
+        withAccountLifecycleLock(accountId, () -> {
+            log.warn("【账号{}】风控熔断，停止WebSocket并取消重连: {}", accountId, reason);
+            stopWebSocketInternal(accountId);
+            return true;
+        });
+    }
+
+    @Override
+    public void startAccountsStaggeredAsync(java.util.List<Long> accountIds) {
+        startAccountsStaggeredAsync(accountIds, ignored -> { }, () -> { });
+    }
+
+    @Override
+    public Future<?> startAccountsStaggeredAsync(java.util.List<Long> accountIds,
+            java.util.function.Consumer<Long> onAccountProcessed, Runnable onComplete) {
+        if (accountIds == null || accountIds.isEmpty()) {
+            if (onComplete != null) {
+                onComplete.run();
+            }
+            return CompletableFuture.completedFuture(null);
+        }
+        java.util.List<Long> accountSnapshot = accountIds.stream()
+                .filter(java.util.Objects::nonNull)
+                .distinct()
+                .toList();
+        if (accountSnapshot.isEmpty()) {
+            if (onComplete != null) {
+                onComplete.run();
+            }
+            return CompletableFuture.completedFuture(null);
+        }
+        final long runGeneration = stopAllGeneration.get();
+        final FutureTask<Void> task = new FutureTask<>(() -> {
+            for (int index = 0; index < accountSnapshot.size(); index++) {
+                Long accountId = accountSnapshot.get(index);
+                if (Thread.currentThread().isInterrupted() || isFenced(runGeneration)) {
+                    return null;
+                }
+                try {
+                    if (stoppingAccounts.contains(accountId)) {
+                        log.info("账号正在删除，跳过后台错峰启动: accountId={}", accountId);
+                    } else if (riskGuardService.isOperationAllowed(accountId, "WS_CONNECT")) {
+                        startWebSocketForGeneration(accountId, runGeneration);
+                    } else {
+                        log.info("账号风控状态禁止后台启动: accountId={}", accountId);
+                    }
+                } catch (Throwable e) {
+                    log.warn("后台错峰启动单个账号失败，继续处理后续账号: accountId={}", accountId, e);
+                } finally {
+                    if (onAccountProcessed != null) {
+                        try {
+                            onAccountProcessed.accept(accountId);
+                        } catch (Throwable e) {
+                            log.warn("更新账号启动进度失败: accountId={}", accountId, e);
+                        }
+                    }
+                }
+
+                if (index < accountSnapshot.size() - 1) {
+                    try {
+                        Thread.sleep(nextStartupDelayMillis());
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return null;
+                    }
+                }
+            }
+            return null;
+        }) {
+            @Override
+            protected void done() {
+                synchronized (startupTaskLock) {
+                    if (startupTask == this) {
+                        startupTask = null;
+                    }
+                }
+                if (!isCancelled() && !isFenced(runGeneration) && onComplete != null) {
+                    try {
+                        onComplete.run();
+                    } catch (Throwable e) {
+                        log.warn("完成账号启动后的回调失败", e);
+                    }
+                }
+            }
+        };
+
+        synchronized (startupTaskLock) {
+            if (stoppingAll) {
+                task.cancel(false);
+                return task;
+            }
+            if (startupTask != null && !startupTask.isDone()) {
+                return startupTask;
+            }
+            startupTask = task;
+            startupExecutor.execute(task);
+        }
+        return task;
+    }
+
+    long nextStartupDelayMillis() {
+        return ThreadLocalRandom.current().nextLong(3_000L, 8_001L);
+    }
+
+    private boolean isFenced(long expectedGeneration) {
+        return stoppingAll || stopAllGeneration.get() != expectedGeneration;
     }
 
     /**
@@ -459,6 +690,7 @@ public class WebSocketServiceImpl implements WebSocketService {
      * 3. 心跳循环break后，外层while True循环会自动重连
      */
     private void startHeartbeat(Long accountId, XianyuWebSocketClient client) {
+        long taskGeneration = stopAllGeneration.get();
         // 初始化心跳响应时间（秒级时间戳，对齐Python）
         long currentTime = System.currentTimeMillis() / 1000;
         lastHeartbeatResponseTimes.put(accountId, currentTime);
@@ -483,7 +715,9 @@ public class WebSocketServiceImpl implements WebSocketService {
                     
                     // 参考Python: 每隔heartbeat_interval秒发送一次心跳
                     Long lastSendTime = lastHeartbeatSendTimes.get(accountId);
-                    if (lastSendTime == null || now - lastSendTime >= config.getHeartbeatInterval()) {
+                    int heartbeatJitter = ThreadLocalRandom.current().nextInt(-2, 3);
+                    long heartbeatInterval = Math.max(10, config.getHeartbeatInterval() + heartbeatJitter);
+                    if (lastSendTime == null || now - lastSendTime >= heartbeatInterval) {
                         if (client.isConnected()) {
                             client.sendHeartbeat();
                             lastHeartbeatSendTimes.put(accountId, now);
@@ -501,7 +735,7 @@ public class WebSocketServiceImpl implements WebSocketService {
                             log.warn("【账号{}】心跳响应超时（{}秒无响应，超时阈值{}秒），连接可能已断开",
                                     accountId, now - lastResponseTime, timeout);
                             // 参考Python: heartbeat_loop break，触发外层重连
-                            handleConnectionLost(accountId);
+                            handleConnectionLost(accountId, taskGeneration);
                         }
                     }
                 } catch (Exception e) {
@@ -534,6 +768,7 @@ public class WebSocketServiceImpl implements WebSocketService {
      * - Token有效期20小时，但每1小时主动刷新一次，保持连接活跃
      */
     private void startTokenRefresh(Long accountId) {
+        long taskGeneration = stopAllGeneration.get();
         // 初始化Token刷新时间为当前时间（秒级时间戳）
         long currentTime = System.currentTimeMillis() / 1000;
         lastTokenRefreshTimes.put(accountId, currentTime);
@@ -547,6 +782,9 @@ public class WebSocketServiceImpl implements WebSocketService {
         ScheduledFuture<?> tokenRefreshTask = tokenRefreshScheduler.scheduleAtFixedRate(
             () -> {
                 try {
+                    if (isFenced(taskGeneration) || stoppingAccounts.contains(accountId)) {
+                        return;
+                    }
                     Long lastRefreshTime = lastTokenRefreshTimes.get(accountId);
                     if (lastRefreshTime == null) {
                         return;
@@ -565,7 +803,7 @@ public class WebSocketServiceImpl implements WebSocketService {
                         connectionRestartFlags.put(accountId, true);
                         
                         // 参考Python: 刷新Token并重连（成功后关闭旧连接）
-                        refreshTokenAndReconnect(accountId);
+                        refreshTokenAndReconnect(accountId, taskGeneration);
                     } else {
                         // 每10分钟打印一次剩余时间（避免日志过多）
                         if (elapsedSeconds % 600 == 0) {
@@ -594,7 +832,31 @@ public class WebSocketServiceImpl implements WebSocketService {
      * 4. Token刷新失败时，在token_retry_interval后重试
      */
     private void refreshTokenAndReconnect(Long accountId) {
+        refreshTokenAndReconnect(accountId, stopAllGeneration.get());
+    }
+
+    private void refreshTokenAndReconnect(Long accountId, long expectedGeneration) {
+        if (isFenced(expectedGeneration) || stoppingAccounts.contains(accountId)) {
+            return;
+        }
+        withAccountLifecycleLock(accountId, () -> {
+            if (!isFenced(expectedGeneration) && !stoppingAccounts.contains(accountId)) {
+                refreshTokenAndReconnectLocked(accountId, expectedGeneration);
+            }
+            return true;
+        });
+    }
+
+    private void refreshTokenAndReconnectLocked(Long accountId, long expectedGeneration) {
         try {
+            if (isFenced(expectedGeneration) || stoppingAccounts.contains(accountId)) {
+                log.info("账号处于删除或全局停止期间，跳过Token刷新与重连: accountId={}", accountId);
+                return;
+            }
+            if (!riskGuardService.isOperationAllowed(accountId, "WS_CONNECT")) {
+                forceStopForRiskControl(accountId, "Token续期时账号处于风控拦截状态");
+                return;
+            }
             log.info("【账号{}】开始刷新Token并重连...", accountId);
             
             // 参考Python: 刷新Token前先从数据库重新加载最新Cookie
@@ -625,7 +887,7 @@ public class WebSocketServiceImpl implements WebSocketService {
             tokenService.clearToken(accountId);
             
             // 重新启动连接（会自动获取新Token）
-            boolean success = startWebSocket(accountId);
+            boolean success = startWebSocketForGeneration(accountId, expectedGeneration);
             
             if (success) {
                 // 更新Token刷新时间
@@ -642,8 +904,11 @@ public class WebSocketServiceImpl implements WebSocketService {
                 
                 // 参考Python: Token刷新失败后，在token_retry_interval后重试
                 reconnectExecutor.schedule(() -> {
+                    if (isFenced(expectedGeneration) || stoppingAccounts.contains(accountId)) {
+                        return;
+                    }
                     log.info("【账号{}】Token刷新重试间隔已到，开始重试...", accountId);
-                    refreshTokenAndReconnect(accountId);
+                    refreshTokenAndReconnect(accountId, expectedGeneration);
                 }, config.getTokenRetryInterval(), TimeUnit.SECONDS);
             }
         } catch (Exception e) {
@@ -652,8 +917,11 @@ public class WebSocketServiceImpl implements WebSocketService {
             
             // 参考Python: 异常后也要重试
             reconnectExecutor.schedule(() -> {
+                if (isFenced(expectedGeneration) || stoppingAccounts.contains(accountId)) {
+                    return;
+                }
                 log.info("【账号{}】Token刷新重试间隔已到，开始重试...", accountId);
-                refreshTokenAndReconnect(accountId);
+                refreshTokenAndReconnect(accountId, expectedGeneration);
             }, config.getTokenRetryInterval(), TimeUnit.SECONDS);
         }
     }
@@ -665,6 +933,11 @@ public class WebSocketServiceImpl implements WebSocketService {
     private void handleConnectionLost(Long accountId) {
         log.warn("【账号{}】检测到连接丢失（心跳超时），准备重连...", accountId);
         scheduleReconnect(accountId, config.getReconnectDelay(), false);
+    }
+
+    private void handleConnectionLost(Long accountId, long expectedGeneration) {
+        log.warn("【账号{}】检测到连接丢失（心跳超时），准备重连...", accountId);
+        scheduleReconnect(accountId, config.getReconnectDelay(), false, expectedGeneration);
     }
     
     /**
@@ -681,6 +954,18 @@ public class WebSocketServiceImpl implements WebSocketService {
      * @param isManualRestart 是否主动重启（Token刷新等）
      */
     private void scheduleReconnect(Long accountId, int delaySeconds, boolean isManualRestart) {
+        scheduleReconnect(accountId, delaySeconds, isManualRestart, stopAllGeneration.get());
+    }
+
+    private void scheduleReconnect(Long accountId, int delaySeconds, boolean isManualRestart, long expectedGeneration) {
+        if (isFenced(expectedGeneration) || stoppingAccounts.contains(accountId)) {
+            log.info("账号正在删除，跳过重连调度: accountId={}", accountId);
+            return;
+        }
+        if (!riskGuardService.isOperationAllowed(accountId, "WS_CONNECT")) {
+            forceStopForRiskControl(accountId, "风控状态禁止WebSocket重连");
+            return;
+        }
         // 取消已有的重连任务（防止重复）
         Future<?> existingTask = reconnectTasks.get(accountId);
         if (existingTask != null && !existingTask.isDone()) {
@@ -706,6 +991,10 @@ public class WebSocketServiceImpl implements WebSocketService {
         
         ScheduledFuture<?> reconnectTask = reconnectExecutor.schedule(() -> {
             try {
+                if (isFenced(expectedGeneration) || stoppingAccounts.contains(accountId)) {
+                    reconnectTasks.remove(accountId);
+                    return;
+                }
                 reconnectTasks.remove(accountId);
                 
                 // 停止当前连接和心跳
@@ -732,7 +1021,7 @@ public class WebSocketServiceImpl implements WebSocketService {
                 }
                 
                 // 重新启动连接
-                boolean success = startWebSocket(accountId);
+                boolean success = startWebSocketForGeneration(accountId, expectedGeneration);
                 
                 if (success) {
                     // 重连成功，重置计数
@@ -765,11 +1054,11 @@ public class WebSocketServiceImpl implements WebSocketService {
                     }
                     
                     // 参考Python: 重连失败后继续尝试（while True循环）
-                    scheduleReconnect(accountId, config.getReconnectDelay(), false);
+                    scheduleReconnect(accountId, config.getReconnectDelay(), false, expectedGeneration);
                 }
             } catch (Exception e) {
                 log.error("【账号{}】重连异常，将继续尝试...", accountId, e);
-                scheduleReconnect(accountId, config.getReconnectDelay(), false);
+                scheduleReconnect(accountId, config.getReconnectDelay(), false, expectedGeneration);
             }
         }, actualDelay, TimeUnit.SECONDS);
         
@@ -819,7 +1108,8 @@ public class WebSocketServiceImpl implements WebSocketService {
     @Override
     public boolean sendMessage(Long accountId, String cid, String toId, String text) {
         try {
-            log.info("发送消息: accountId={}, cid={}, toId={}, text={}", accountId, cid, toId, text);
+            log.info("发送消息: accountId={}, cid={}, toId={}, textLength={}", accountId, cid, toId,
+                    text == null ? 0 : text.length());
             
             // 获取WebSocket客户端
             XianyuWebSocketClient client = webSocketClients.get(accountId);
@@ -845,25 +1135,31 @@ public class WebSocketServiceImpl implements WebSocketService {
 
     @Override
     public boolean sendMessageWithResult(Long accountId, String cid, String toId, String text) {
+        return sendMessageAwaitAck(accountId, cid, toId, text) == WsSendStatus.ACK_OK;
+    }
+
+    @Override
+    public WsSendStatus sendMessageAwaitAck(Long accountId, String cid, String toId, String text) {
         try {
-            log.info("发送消息(等待结果): accountId={}, cid={}, toId={}, text={}", accountId, cid, toId, text);
+            log.info("发送消息(等待ACK): accountId={}, cid={}, toId={}, textLength={}", accountId, cid, toId,
+                    text == null ? 0 : text.length());
             
             XianyuWebSocketClient client = webSocketClients.get(accountId);
             if (client == null) {
                 log.error("WebSocket客户端不存在: accountId={}", accountId);
-                return false;
+                return WsSendStatus.NOT_CONNECTED;
             }
             
             if (!client.isConnected()) {
                 log.error("WebSocket未连接: accountId={}", accountId);
-                return false;
+                return WsSendStatus.NOT_CONNECTED;
             }
             
-            return client.sendMessageWithResult(cid, toId, text);
+            return client.sendMessageAwaitAck(cid, toId, text);
             
         } catch (Exception e) {
             log.error("发送消息失败: accountId={}, cid={}, toId={}", accountId, cid, toId, e);
-            return false;
+            return WsSendStatus.ACK_FAIL;
         }
     }
 
@@ -877,8 +1173,8 @@ public class WebSocketServiceImpl implements WebSocketService {
     @Override
     public boolean sendImageMessage(Long accountId, String cid, String toId, String imageUrl, int width, int height) {
         try {
-            log.info("发送图片消息: accountId={}, cid={}, toId={}, url={}, size={}x{}", 
-                    accountId, cid, toId, imageUrl, width, height);
+            log.info("发送图片消息: accountId={}, cid={}, toId={}, size={}x{}",
+                    accountId, cid, toId, width, height);
             
             XianyuWebSocketClient client = webSocketClients.get(accountId);
             if (client == null) {
@@ -902,26 +1198,31 @@ public class WebSocketServiceImpl implements WebSocketService {
 
     @Override
     public boolean sendImageMessageWithResult(Long accountId, String cid, String toId, String imageUrl, int width, int height) {
+        return sendImageMessageAwaitAck(accountId, cid, toId, imageUrl, width, height) == WsSendStatus.ACK_OK;
+    }
+
+    @Override
+    public WsSendStatus sendImageMessageAwaitAck(Long accountId, String cid, String toId, String imageUrl, int width, int height) {
         try {
-            log.info("发送图片消息(等待结果): accountId={}, cid={}, toId={}, url={}, size={}x{}",
-                    accountId, cid, toId, imageUrl, width, height);
+            log.info("发送图片消息(等待ACK): accountId={}, cid={}, toId={}, size={}x{}",
+                    accountId, cid, toId, width, height);
 
             XianyuWebSocketClient client = webSocketClients.get(accountId);
             if (client == null) {
                 log.error("WebSocket客户端不存在: accountId={}", accountId);
-                return false;
+                return WsSendStatus.NOT_CONNECTED;
             }
 
             if (!client.isConnected()) {
                 log.error("WebSocket未连接: accountId={}", accountId);
-                return false;
+                return WsSendStatus.NOT_CONNECTED;
             }
 
-            return client.sendImageMessageWithResult(cid, toId, imageUrl, width, height);
+            return client.sendImageMessageAwaitAck(cid, toId, imageUrl, width, height);
 
         } catch (Exception e) {
             log.error("发送图片消息失败: accountId={}, cid={}, toId={}", accountId, cid, toId, e);
-            return false;
+            return WsSendStatus.ACK_FAIL;
         }
     }
 
@@ -932,12 +1233,36 @@ public class WebSocketServiceImpl implements WebSocketService {
     public void cleanup() {
         log.info("应用关闭，清理WebSocket资源");
         stopAllWebSockets();
-        
-        // 关闭Token刷新调度器
-        tokenRefreshScheduler.shutdown();
-        
-        // 关闭重连调度器
-        reconnectExecutor.shutdown();
+        shutdownGracefully(startupExecutor);
+        shutdownGracefully(heartbeatScheduler);
+        shutdownGracefully(tokenRefreshScheduler);
+        shutdownGracefully(reconnectExecutor);
+        shutdownGracefully(wsMessageExecutor);
+    }
+
+    private boolean withAccountLifecycleLock(Long accountId, BooleanSupplier action) {
+        if (accountId == null || accountId <= 0) {
+            return false;
+        }
+        ReentrantLock lifecycleLock = accountLifecycleLocks.computeIfAbsent(accountId, ignored -> new ReentrantLock());
+        lifecycleLock.lock();
+        try {
+            return action.getAsBoolean();
+        } finally {
+            lifecycleLock.unlock();
+        }
+    }
+
+    private void shutdownGracefully(ExecutorService executor) {
+        executor.shutdown();
+        try {
+            if (!executor.awaitTermination(30, TimeUnit.SECONDS)) {
+                executor.shutdownNow();
+            }
+        } catch (InterruptedException e) {
+            executor.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
     }
 
     private void triggerWsDisconnectNotify(Long accountId) {

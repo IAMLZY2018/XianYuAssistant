@@ -41,6 +41,11 @@ public class XianyuAccount {
      * 账号状态 1:正常 -1:需要手机号验证
      */
     private Integer status;
+
+    /**
+     * 服务启动后是否自动连接，默认开启
+     */
+    private Integer autoConnect = 1;
     
     /**
      * 创建时间（SQLite存储为TEXT）

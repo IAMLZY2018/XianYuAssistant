@@ -2,14 +2,22 @@ package com.feijimiao.xianyuassistant.controller;
 
 import com.feijimiao.xianyuassistant.common.ResultObject;
 import com.feijimiao.xianyuassistant.entity.XianyuAccount;
+import com.feijimiao.xianyuassistant.controller.dto.BatchWebSocketStatusDTO;
+import com.feijimiao.xianyuassistant.controller.dto.StartupStatusDTO;
 import com.feijimiao.xianyuassistant.controller.dto.UpdateCookieReqDTO;
 import com.feijimiao.xianyuassistant.controller.dto.UpdateCookieRespDTO;
+import com.feijimiao.xianyuassistant.service.AccountStartupCoordinator;
 import com.feijimiao.xianyuassistant.service.CookieRefreshService;
 import com.feijimiao.xianyuassistant.service.WebSocketService;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Lazy;
 import org.springframework.web.bind.annotation.*;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 
 /**
  * WebSocket控制器
@@ -22,6 +30,22 @@ public class WebSocketController {
 
     @Autowired
     private WebSocketService webSocketService;
+
+    @Autowired
+    private AccountStartupCoordinator accountStartupCoordinator;
+
+    @Autowired
+    private com.feijimiao.xianyuassistant.mapper.XianyuAccountMapper accountMapper;
+
+    @Autowired
+    private com.feijimiao.xianyuassistant.mapper.XianyuCookieMapper batchCookieMapper;
+
+    @Autowired
+    private com.feijimiao.xianyuassistant.mapper.XianyuGoodsConfigMapper goodsConfigMapper;
+
+    @Autowired
+    @Lazy
+    private com.feijimiao.xianyuassistant.service.AccountRiskGuardService riskGuardService;
     
     @Autowired
     private org.springframework.context.ApplicationContext applicationContext;
@@ -40,6 +64,92 @@ public class WebSocketController {
     
     @Autowired
     private com.feijimiao.xianyuassistant.service.OperationLogService operationLogService;
+
+    @GetMapping("/startupStatus")
+    public ResultObject<StartupStatusDTO> getStartupStatus() {
+        return ResultObject.success(accountStartupCoordinator.getStartupStatus());
+    }
+
+    @PostMapping("/startAll")
+    public ResultObject<StartupStatusDTO> startAllEnabledAccounts() {
+        try {
+            return ResultObject.success(accountStartupCoordinator.triggerStartAllEnabledAccounts(),
+                    "已提交账号错峰启动任务");
+        } catch (Exception e) {
+            log.error("提交全部账号错峰启动失败", e);
+            return ResultObject.failed("提交全部账号错峰启动失败");
+        }
+    }
+
+    @PostMapping("/stopAll")
+    public ResultObject<Integer> stopAllAccounts() {
+        try {
+            return ResultObject.success(accountStartupCoordinator.stopAllAccounts(), "已停止全部在线账号");
+        } catch (Exception e) {
+            log.error("停止全部账号失败", e);
+            return ResultObject.failed("停止全部账号失败");
+        }
+    }
+
+    /** 批量连接状态只返回安全状态字段，不含 Cookie 或 Token 明文。 */
+    @GetMapping("/status/batch")
+    public ResultObject<List<BatchWebSocketStatusDTO>> getBatchWebSocketStatus() {
+        try {
+            List<XianyuAccount> accounts = accountMapper.selectList(
+                    new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<XianyuAccount>()
+                            .orderByAsc(XianyuAccount::getId));
+            List<BatchWebSocketStatusDTO> items = new ArrayList<>(accounts.size());
+            Map<Long, Boolean> connectionStates = webSocketService.getAllConnectionStates();
+
+            for (XianyuAccount account : accounts) {
+                BatchWebSocketStatusDTO item = new BatchWebSocketStatusDTO();
+                Long accountId = account.getId();
+                item.setXianyuAccountId(accountId);
+                item.setAccountNote(account.getAccountNote());
+                item.setUnb(account.getUnb());
+                item.setAccountStatus(account.getStatus());
+                item.setAutoConnect(account.getAutoConnect() == null ? 1 : account.getAutoConnect());
+                item.setConnected(Boolean.TRUE.equals(connectionStates.get(accountId))
+                        || webSocketService.isConnected(accountId));
+
+                com.feijimiao.xianyuassistant.entity.XianyuCookie cookie = batchCookieMapper.selectOne(
+                        new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<com.feijimiao.xianyuassistant.entity.XianyuCookie>()
+                                .eq(com.feijimiao.xianyuassistant.entity.XianyuCookie::getXianyuAccountId, accountId)
+                                .orderByDesc(com.feijimiao.xianyuassistant.entity.XianyuCookie::getCreatedTime)
+                                .last("LIMIT 1"));
+                item.setCookieStatus(cookie == null ? null : cookie.getCookieStatus());
+                item.setHasWebsocketToken(cookie != null && cookie.getWebsocketToken() != null
+                        && !cookie.getWebsocketToken().isBlank());
+                item.setTokenExpireTime(cookie == null || cookie.getTokenExpireTime() == null
+                        ? 0L : cookie.getTokenExpireTime());
+
+                try {
+                    Map<String, Object> risk = riskGuardService.getRiskStatus(accountId);
+                    Object level = risk.get("riskLevel");
+                    Object reason = risk.get("riskReason");
+                    item.setRiskLevel(level == null ? "NORMAL" : String.valueOf(level));
+                    item.setRiskReason(com.feijimiao.xianyuassistant.utils.SensitiveMaskUtils
+                            .maskText(reason == null ? null : String.valueOf(reason)));
+                } catch (Exception e) {
+                    log.warn("读取账号风控状态失败: accountId={}", accountId, e);
+                    item.setRiskLevel("NORMAL");
+                    item.setRiskReason(null);
+                }
+
+                List<com.feijimiao.xianyuassistant.entity.XianyuGoodsConfig> configs =
+                        goodsConfigMapper.selectByAccountId(accountId);
+                item.setAutoDeliveryOn(configs != null && configs.stream().anyMatch(config ->
+                        config.getXianyuAutoDeliveryOn() != null && config.getXianyuAutoDeliveryOn() == 1));
+                item.setAutoReplyOn(configs != null && configs.stream().anyMatch(config ->
+                        config.getXianyuAutoReplyOn() != null && config.getXianyuAutoReplyOn() == 1));
+                items.add(item);
+            }
+            return ResultObject.success(items);
+        } catch (Exception e) {
+            log.error("批量查询WebSocket状态失败", e);
+            return ResultObject.failed("批量查询WebSocket状态失败");
+        }
+    }
 
     /**
      * 启动WebSocket连接
@@ -192,8 +302,9 @@ public class WebSocketController {
     @PostMapping("/sendMessage")
     public ResultObject<String> sendMessage(@RequestBody SendMessageReqDTO reqDTO) {
         try {
-            log.info("发送消息请求: xianyuAccountId={}, cid={}, toId={}, text={}", 
-                    reqDTO.getXianyuAccountId(), reqDTO.getCid(), reqDTO.getToId(), reqDTO.getText());
+            log.info("发送消息请求: xianyuAccountId={}, cid={}, toId={}, textLength={}",
+                    reqDTO.getXianyuAccountId(), reqDTO.getCid(), reqDTO.getToId(),
+                    reqDTO.getText() == null ? 0 : reqDTO.getText().length());
             
             // 参数校验
             if (reqDTO.getXianyuAccountId() == null) {
@@ -253,8 +364,8 @@ public class WebSocketController {
     @PostMapping("/sendImageMessage")
     public ResultObject<String> sendImageMessage(@RequestBody SendImageMessageReqDTO reqDTO) {
         try {
-            log.info("发送图片消息请求: xianyuAccountId={}, cid={}, toId={}, imageUrl={}", 
-                    reqDTO.getXianyuAccountId(), reqDTO.getCid(), reqDTO.getToId(), reqDTO.getImageUrl());
+            log.info("发送图片消息请求: xianyuAccountId={}, cid={}, toId={}",
+                    reqDTO.getXianyuAccountId(), reqDTO.getCid(), reqDTO.getToId());
             
             // 参数校验
             if (reqDTO.getXianyuAccountId() == null) {
@@ -564,8 +675,7 @@ public class WebSocketController {
                 return ResultObject.success(respDTO);
             } else if (mh5tkSuccess || wsTokenSuccess) {
                 respDTO.setMessage("⚠️ 部分Token刷新成功");
-                log.warn("【账号{}】⚠️ 部分Token刷新成功: _m_h5_tk={}, websocket_token={}", 
-                        reqDTO.getXianyuAccountId(), mh5tkSuccess, wsTokenSuccess);
+                log.warn("【账号{}】⚠️ 部分Token刷新成功", reqDTO.getXianyuAccountId());
                 
                 operationLogService.log(reqDTO.getXianyuAccountId(),
                         com.feijimiao.xianyuassistant.constants.OperationConstants.Type.REFRESH,

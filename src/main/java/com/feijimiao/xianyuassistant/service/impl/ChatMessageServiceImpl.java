@@ -128,14 +128,21 @@ public class ChatMessageServiceImpl implements ChatMessageService {
     @Override
     public ResultObject<?> getContextMessages(MsgContextReqDTO reqDTO) {
         try {
+            if (reqDTO == null || reqDTO.getXianyuAccountId() == null) {
+                return ResultObject.validateFailed("xianyuAccountId不能为空");
+            }
+            if (accountMapper.selectById(reqDTO.getXianyuAccountId()) == null) {
+                return ResultObject.validateFailed("账号不存在");
+            }
             if (reqDTO.getSid() == null || reqDTO.getSid().isEmpty()) {
                 return ResultObject.validateFailed("sid不能为空");
             }
             
-            int limit = reqDTO.getLimit() != null && reqDTO.getLimit() > 0 ? reqDTO.getLimit() : 20;
-            int offset = reqDTO.getOffset() != null && reqDTO.getOffset() >= 0 ? reqDTO.getOffset() : 0;
+            int limit = reqDTO.getLimit() == null ? 20 : Math.max(1, Math.min(100, reqDTO.getLimit()));
+            int offset = reqDTO.getOffset() == null ? 0 : Math.max(0, reqDTO.getOffset());
             
-            List<XianyuChatMessage> messages = chatMessageMapper.findRecentBySId(reqDTO.getSid(), limit, offset);
+            List<XianyuChatMessage> messages = chatMessageMapper.findRecentByAccountIdAndSId(
+                    reqDTO.getXianyuAccountId(), reqDTO.getSid(), limit, offset);
             
             List<MsgDTO> msgDTOList = new ArrayList<>();
             if (messages != null) {

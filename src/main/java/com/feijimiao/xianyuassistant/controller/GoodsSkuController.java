@@ -25,29 +25,55 @@ public class GoodsSkuController {
     @Autowired
     private GoodsSkuPropertyService goodsSkuPropertyService;
 
+    @Autowired
+    private com.feijimiao.xianyuassistant.mapper.XianyuAccountMapper accountMapper;
+
+    @Autowired
+    private com.feijimiao.xianyuassistant.mapper.XianyuGoodsInfoMapper goodsInfoMapper;
+
     @PostMapping("/list")
-    public ResultObject<List<XianyuGoodsSku>> listByGoodsId(@RequestParam("xyGoodsId") String xyGoodsId) {
+    public ResultObject<List<XianyuGoodsSku>> listByGoodsId(@RequestParam("xianyuAccountId") Long accountId,
+                                                            @RequestParam("xyGoodsId") String xyGoodsId) {
         try {
-            List<XianyuGoodsSku> skuList = goodsSkuService.listByXyGoodsId(xyGoodsId);
+            if (!ownsGoods(accountId, xyGoodsId)) {
+                return ResultObject.validateFailed("商品不存在或不属于当前账号");
+            }
+            List<XianyuGoodsSku> skuList = goodsSkuService.listByAccountIdAndXyGoodsId(accountId, xyGoodsId);
             return ResultObject.success(skuList);
         } catch (Exception e) {
-            log.error("查询商品SKU列表失败: xyGoodsId={}", xyGoodsId, e);
+            log.error("查询商品SKU列表失败: accountId={}, xyGoodsId={}", accountId, xyGoodsId, e);
             return ResultObject.failed("查询商品SKU列表失败: " + e.getMessage());
         }
     }
 
     @PostMapping("/detail")
-    public ResultObject<Map<String, Object>> skuDetail(@RequestParam("xyGoodsId") String xyGoodsId) {
+    public ResultObject<Map<String, Object>> skuDetail(@RequestParam("xianyuAccountId") Long accountId,
+                                                       @RequestParam("xyGoodsId") String xyGoodsId) {
         try {
-            List<XianyuGoodsSku> skuList = goodsSkuService.listByXyGoodsId(xyGoodsId);
-            List<XianyuGoodsSkuProperty> propertyList = goodsSkuPropertyService.listByXyGoodsId(xyGoodsId);
+            if (!ownsGoods(accountId, xyGoodsId)) {
+                return ResultObject.validateFailed("商品不存在或不属于当前账号");
+            }
+            List<XianyuGoodsSku> skuList = goodsSkuService.listByAccountIdAndXyGoodsId(accountId, xyGoodsId);
+            List<XianyuGoodsSkuProperty> propertyList = goodsSkuPropertyService
+                    .listByAccountIdAndXyGoodsId(accountId, xyGoodsId);
             Map<String, Object> data = new HashMap<>();
             data.put("skuList", skuList);
             data.put("propertyList", propertyList);
             return ResultObject.success(data);
         } catch (Exception e) {
-            log.error("查询商品SKU详情失败: xyGoodsId={}", xyGoodsId, e);
+            log.error("查询商品SKU详情失败: accountId={}, xyGoodsId={}", accountId, xyGoodsId, e);
             return ResultObject.failed("查询商品SKU详情失败: " + e.getMessage());
         }
+    }
+
+    private boolean ownsGoods(Long accountId, String xyGoodsId) {
+        if (accountId == null || accountId <= 0 || xyGoodsId == null || xyGoodsId.isBlank()
+                || accountMapper.selectById(accountId) == null) {
+            return false;
+        }
+        return goodsInfoMapper.selectOne(new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<
+                com.feijimiao.xianyuassistant.entity.XianyuGoodsInfo>()
+                .eq(com.feijimiao.xianyuassistant.entity.XianyuGoodsInfo::getXianyuAccountId, accountId)
+                .eq(com.feijimiao.xianyuassistant.entity.XianyuGoodsInfo::getXyGoodId, xyGoodsId)) != null;
     }
 }

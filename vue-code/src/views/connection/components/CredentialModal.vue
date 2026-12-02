@@ -9,7 +9,7 @@ interface ConnectionStatus {
   xianyuAccountId?: number
   connected?: boolean
   status?: string
-  cookieStatus?: number
+  cookieStatus?: number | null
   cookieText?: string
   mH5Tk?: string
   mh5Tk?: string
@@ -33,14 +33,14 @@ const emit = defineEmits<Emits>()
 
 const h5Token = computed(() => props.connectionStatus?.mH5Tk || props.connectionStatus?.mh5Tk)
 
-const getCookieStatusColor = (status?: number) => {
+const getCookieStatusColor = (status?: number | null) => {
   if (status === 1) return '#30D158'
   if (status === 2) return '#FF9F0A'
   if (status === 3) return '#FF453A'
   return 'rgba(28,28,30,.55)'
 }
 
-const getCookieStatusText = (status?: number) => {
+const getCookieStatusText = (status?: number | null) => {
   if (status === 1) return '有效'
   if (status === 2) return '过期'
   if (status === 3) return '失效'

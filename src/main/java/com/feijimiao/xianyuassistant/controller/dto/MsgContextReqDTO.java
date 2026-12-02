@@ -7,6 +7,9 @@ import lombok.Data;
  */
 @Data
 public class MsgContextReqDTO {
+
+    /** 当前查询的闲鱼账号ID。 */
+    private Long xianyuAccountId;
     
     /**
      * 会话ID

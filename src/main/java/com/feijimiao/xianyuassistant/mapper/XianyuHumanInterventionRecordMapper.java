@@ -18,4 +18,7 @@ public interface XianyuHumanInterventionRecordMapper {
 
     @Delete("DELETE FROM xianyu_human_intervention_record WHERE end_time < datetime('now', 'localtime')")
     int cleanExpired();
+
+    @Delete("DELETE FROM xianyu_human_intervention_record WHERE xianyu_account_id = #{accountId}")
+    int deleteByAccountId(@Param("accountId") Long accountId);
 }

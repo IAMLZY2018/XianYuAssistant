@@ -29,13 +29,8 @@ public interface GoodsInfoService {
      */
     int batchSaveOrUpdateGoodsInfo(List<ItemDTO> itemList, Long xianyuAccountId);
     
-    /**
-     * 根据闲鱼商品ID获取商品信息
-     *
-     * @param xyGoodId 闲鱼商品ID
-     * @return 商品信息
-     */
-    XianyuGoodsInfo getByXyGoodId(String xyGoodId);
+    /** 根据账号ID和闲鱼商品ID获取商品信息。 */
+    XianyuGoodsInfo getByAccountIdAndXyGoodId(Long xianyuAccountId, String xyGoodId);
     
     /**
      * 根据状态查询商品列表
@@ -109,7 +104,7 @@ public interface GoodsInfoService {
      * @param detailInfo 商品详情信息
      * @return 是否更新成功
      */
-    boolean updateDetailInfo(String xyGoodId, String detailInfo);
+    boolean updateDetailInfo(Long xianyuAccountId, String xyGoodId, String detailInfo);
     
     /**
      * 根据商品ID获取商品详情信息
@@ -117,7 +112,7 @@ public interface GoodsInfoService {
      * @param xyGoodId 闲鱼商品ID
      * @return 商品详情信息
      */
-    String getDetailInfoByGoodsId(String xyGoodId);
+    String getDetailInfoByGoodsId(Long xianyuAccountId, String xyGoodId);
     
     /**
      * 删除商品信息
@@ -128,7 +123,7 @@ public interface GoodsInfoService {
      */
     boolean deleteGoodsInfo(Long xianyuAccountId, String xyGoodId);
 
-    boolean updateSkuCount(String xyGoodId, int skuCount);
+    boolean updateSkuCount(Long xianyuAccountId, String xyGoodId, int skuCount);
 
     /**
      * 标记本地在售但远程不存在的商品为已下架

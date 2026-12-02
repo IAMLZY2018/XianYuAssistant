@@ -1,11 +1,17 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, computed } from 'vue'
-import { getAccountList } from '@/api/account'
+import { useRoute } from 'vue-router'
+import { storeToRefs } from 'pinia'
 import { getPendingOrders, deliverPendingOrders, consignDummyDelivery } from '@/api/order'
+import { useAccountStore } from '@/stores/account'
 
-
-const accounts = ref<any[]>([])
-const selectedAccountId = ref<number | null>(null)
+const route = useRoute()
+const accountStore = useAccountStore()
+const { accounts, currentAccountId } = storeToRefs(accountStore)
+const selectedAccountId = computed({
+  get: () => currentAccountId.value,
+  set: (id: number | null) => accountStore.setCurrentAccountId(id)
+})
 const pendingOrders = ref<any[]>([])
 const loading = ref(false)
 const delivering = ref(false)
@@ -18,6 +24,7 @@ let refreshTimer: ReturnType<typeof setInterval> | null = null
 
 const autoDeliver = ref(false)
 let deliverTimer: ReturnType<typeof setInterval> | null = null
+let requestSeq = 0
 
 const lastDeliverCount = ref<number | null>(null)
 
@@ -26,31 +33,57 @@ onUnmounted(() => { stopAutoRefresh(); stopAutoDeliver() })
 
 const loadAccounts = async () => {
   try {
-    const res = await getAccountList()
-    if ((res.code === 200 || res.code === 0) && res.data) {
-      accounts.value = res.data.accounts || res.data || []
-      if (accounts.value.length > 0 && !selectedAccountId.value) {
-        selectedAccountId.value = Number(accounts.value[0].id)
-        loadOrders()
-      }
+    await accountStore.fetchAccounts()
+    const queryValue = Array.isArray(route.query.accountId) ? route.query.accountId[0] : route.query.accountId
+    const queryId = queryValue ? Number(queryValue) : null
+    if (queryId && accounts.value.some(account => Number(account.id) === queryId)) {
+      accountStore.setCurrentAccountId(queryId)
+    } else {
+      accountStore.ensureValidSelection()
     }
+    if (selectedAccountId.value) await loadOrders()
+    else clearAccountData()
   } catch (e) { console.error('加载账号列表失败:', e) }
 }
 
 const loadOrders = async () => {
-  if (!selectedAccountId.value) return
+  if (!selectedAccountId.value) {
+    requestSeq++
+    clearAccountData()
+    return
+  }
+  const accountId = selectedAccountId.value
+  const currentRequestSeq = ++requestSeq
   loading.value = true
   try {
-
-    const res = await getPendingOrders(selectedAccountId.value)
+    const res = await getPendingOrders(accountId)
+    if (currentRequestSeq !== requestSeq || accountId !== selectedAccountId.value) return
     if ((res.code === 200 || res.code === 0) && res.data) {
       pendingOrders.value = res.data
     } else { pendingOrders.value = [] }
-  } catch (e) { console.error('加载待发货订单失败:', e); pendingOrders.value = [] }
-  finally { loading.value = false }
+  } catch (e) {
+    if (currentRequestSeq === requestSeq && accountId === selectedAccountId.value) {
+      console.error('加载待发货订单失败:', e)
+      pendingOrders.value = []
+    }
+  } finally { if (currentRequestSeq === requestSeq) loading.value = false }
 }
 
-const onAccountChange = () => { loadOrders() }
+const onAccountChange = () => {
+  accountStore.setCurrentAccountId(selectedAccountId.value)
+  requestSeq++
+  pendingOrders.value = []
+  lastDeliverCount.value = null
+  if (selectedAccountId.value) loadOrders()
+  else clearAccountData()
+}
+
+const clearAccountData = () => {
+  requestSeq++
+  pendingOrders.value = []
+  loading.value = false
+  lastDeliverCount.value = null
+}
 
 const startAutoRefresh = () => {
   stopAutoRefresh()

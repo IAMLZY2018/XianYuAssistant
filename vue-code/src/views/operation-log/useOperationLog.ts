@@ -1,9 +1,11 @@
 import { ref, computed, onMounted, onUnmounted } from 'vue'
-import { getAccountList } from '@/api/account'
+import { useRoute } from 'vue-router'
+import { storeToRefs } from 'pinia'
 import { queryOperationLogs, deleteOldLogs } from '@/api/operation-log'
 import type { OperationLog } from '@/api/operation-log'
 import type { Account } from '@/types'
 import { showSuccess, showError, showInfo } from '@/utils'
+import { useAccountStore } from '@/stores/account'
 
 // Operation type config
 const operationTypes = [
@@ -39,9 +41,15 @@ const operationStatuses = [
 ]
 
 export function useOperationLog() {
+  const route = useRoute()
+  const accountStore = useAccountStore()
+  const { accounts, currentAccountId } = storeToRefs(accountStore)
   const loading = ref(false)
-  const accounts = ref<Account[]>([])
-  const selectedAccountId = ref<number | null>(null)
+  const selectedAccountId = computed({
+    get: () => currentAccountId.value,
+    set: (id: number | null) => accountStore.setCurrentAccountId(id)
+  })
+  let requestSeq = 0
   const logs = ref<OperationLog[]>([])
   const total = ref(0)
   const page = ref(1)
@@ -80,7 +88,7 @@ export function useOperationLog() {
 
   // Current account
   const currentAccount = computed(() => {
-    return accounts.value.find(acc => acc.id === selectedAccountId.value)
+    return accounts.value.find(acc => Number(acc.id) === selectedAccountId.value)
   })
 
   // Total pages
@@ -160,14 +168,16 @@ export function useOperationLog() {
   const loadAccounts = async () => {
     loading.value = true
     try {
-      const response = await getAccountList()
-      if (response.code === 0 || response.code === 200) {
-        accounts.value = response.data?.accounts || []
-        if (accounts.value.length > 0 && !selectedAccountId.value) {
-          selectedAccountId.value = accounts.value[0]?.id ?? null
-          loadLogs()
-        }
+      await accountStore.fetchAccounts()
+      const queryValue = Array.isArray(route.query.accountId) ? route.query.accountId[0] : route.query.accountId
+      const queryId = queryValue ? Number(queryValue) : null
+      if (queryId && accounts.value.some(account => Number(account.id) === queryId)) {
+        accountStore.setCurrentAccountId(queryId)
+      } else {
+        accountStore.ensureValidSelection()
       }
+      if (selectedAccountId.value) await loadLogs()
+      else clearAccountData()
     } catch (error: any) {
       console.error('加载账号列表失败:', error)
     } finally {
@@ -179,6 +189,9 @@ export function useOperationLog() {
   const selectAccount = (accountId: number, account?: Account) => {
     selectedAccountId.value = accountId
     page.value = 1
+    requestSeq++
+    logs.value = []
+    total.value = 0
     loadLogs()
 
     if (isMobile.value && account) {
@@ -190,17 +203,25 @@ export function useOperationLog() {
   // Handle account select change (for dropdown)
   const handleAccountSelectChange = () => {
     page.value = 1
+    requestSeq++
+    logs.value = []
+    total.value = 0
     loadLogs()
   }
 
   // Load logs
   const loadLogs = async () => {
-    if (!selectedAccountId.value) return
+    if (!selectedAccountId.value) {
+      clearAccountData()
+      return
+    }
 
+    const accountId = selectedAccountId.value
+    const currentRequestSeq = ++requestSeq
     loading.value = true
     try {
       const response = await queryOperationLogs({
-        accountId: selectedAccountId.value,
+        accountId,
         operationType: filterType.value || undefined,
         operationModule: filterModule.value || undefined,
         operationStatus: filterStatus.value !== '' ? Number(filterStatus.value) : undefined,
@@ -208,6 +229,7 @@ export function useOperationLog() {
         pageSize: pageSize.value
       })
 
+      if (currentRequestSeq !== requestSeq || accountId !== selectedAccountId.value) return
       if (response.code === 0 || response.code === 200) {
         logs.value = response.data?.logs || []
         total.value = response.data?.total || 0
@@ -215,14 +237,25 @@ export function useOperationLog() {
         throw new Error(response.msg || '加载失败')
       }
     } catch (error: any) {
-      console.error('加载操作记录失败:', error)
-      // 只有在错误消息未显示过时才弹出提示（避免重复显示）
-      if (!error.messageShown) {
-        showError('加载失败: ' + error.message)
+      if (currentRequestSeq === requestSeq && accountId === selectedAccountId.value) {
+        console.error('加载操作记录失败:', error)
+        if (!error.messageShown) {
+          showError('加载失败: ' + error.message)
+        }
+        logs.value = []
+        total.value = 0
       }
     } finally {
-      loading.value = false
+      if (currentRequestSeq === requestSeq) loading.value = false
     }
+  }
+
+  const clearAccountData = () => {
+    requestSeq++
+    logs.value = []
+    total.value = 0
+    loading.value = false
+    selectedAccountForMobile.value = null
   }
 
   // Filter

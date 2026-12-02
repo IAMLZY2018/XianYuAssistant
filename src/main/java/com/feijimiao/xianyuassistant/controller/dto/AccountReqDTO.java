@@ -12,4 +12,5 @@ public class AccountReqDTO {
     private String unb;           // UNB标识
     private Integer status;       // 状态
     private String cookie;        // Cookie字符串（可选）
+    private Integer autoConnect;  // 服务重启后自动连接，0或1
 }

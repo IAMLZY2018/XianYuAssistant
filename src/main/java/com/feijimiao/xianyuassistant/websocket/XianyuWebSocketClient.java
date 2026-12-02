@@ -2,12 +2,16 @@ package com.feijimiao.xianyuassistant.websocket;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.feijimiao.xianyuassistant.utils.AccountDisplayNameUtils;
+import com.feijimiao.xianyuassistant.utils.SensitiveMaskUtils;
+import com.feijimiao.xianyuassistant.enums.WsSendStatus;
 import lombok.extern.slf4j.Slf4j;
 import org.java_websocket.client.WebSocketClient;
 import org.java_websocket.handshake.ServerHandshake;
 
 import java.net.URI;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ExecutorService;
@@ -34,7 +38,10 @@ public class XianyuWebSocketClient extends WebSocketClient {
     
     // 消息处理并发控制（参考Python的_handle_message_with_semaphore）
     private final Semaphore messageSemaphore = new Semaphore(100); // 最多100个并发消息处理（参考Python）
-    private final ExecutorService messageExecutor = Executors.newFixedThreadPool(10);
+    private static final ExecutorService FALLBACK_MESSAGE_EXECUTOR = new java.util.concurrent.ThreadPoolExecutor(
+            8, 16, 60, TimeUnit.SECONDS, new java.util.concurrent.ArrayBlockingQueue<>(500),
+            new java.util.concurrent.ThreadPoolExecutor.CallerRunsPolicy());
+    private final ExecutorService messageExecutor;
     
     // 消息处理器
     private WebSocketMessageHandler messageHandler;
@@ -65,9 +72,15 @@ public class XianyuWebSocketClient extends WebSocketClient {
     private volatile boolean intentionalClose = false;
 
     public XianyuWebSocketClient(URI serverUri, Map<String, String> headers, String accountId, AccountDisplayNameUtils displayNameUtils) {
+        this(serverUri, headers, accountId, displayNameUtils, FALLBACK_MESSAGE_EXECUTOR);
+    }
+
+    public XianyuWebSocketClient(URI serverUri, Map<String, String> headers, String accountId,
+                                 AccountDisplayNameUtils displayNameUtils, ExecutorService sharedMessageExecutor) {
         super(serverUri, headers);
         this.accountId = accountId;
         this.displayNameUtils = displayNameUtils;
+        this.messageExecutor = sharedMessageExecutor == null ? FALLBACK_MESSAGE_EXECUTOR : sharedMessageExecutor;
     }
     
     /**
@@ -302,10 +315,12 @@ public class XianyuWebSocketClient extends WebSocketClient {
                     // 检查是否是注册响应，保存sid
                     if (headers != null && headers.containsKey("sid")) {
                         sessionId = headers.get("sid").toString();
-                        log.info("【账号{}】已保存会话ID: {}", accountId, sessionId);
+                        log.info("【账号{}】已保存会话ID: {}", accountId,
+                                SensitiveMaskUtils.maskToken(sessionId));
                     }
                     if (headers != null && headers.containsKey("reg-sid")) {
-                        log.info("【账号{}】✅ 注册成功，reg-sid: {}", accountId, headers.get("reg-sid"));
+                        log.info("【账号{}】✅ 注册成功，reg-sid: {}", accountId,
+                                SensitiveMaskUtils.maskToken(headers.get("reg-sid").toString()));
                         
                         // 触发注册成功回调（保存Token）
                         if (onRegistrationSuccess != null) {
@@ -477,11 +492,9 @@ public class XianyuWebSocketClient extends WebSocketClient {
         log.info("{}WebSocket连接关闭 - 关闭方: {}, 代码: {}, 原因: {}", 
                 logPrefix(), closeType, code, reason);
         
-        // 关闭消息处理线程池
-        if (messageExecutor != null && !messageExecutor.isShutdown()) {
-            messageExecutor.shutdown();
-            log.debug("{}消息处理线程池已关闭", logPrefix());
-        }
+        pendingResponses.forEach((mid, future) -> future.completeExceptionally(
+                new IllegalStateException("WebSocket连接已关闭")));
+        pendingResponses.clear();
         
         // 触发连接关闭回调（参考Python的finally块中重连逻辑）
         // 但如果是主动关闭（如Token刷新重连），则不触发回调，由调用方自行处理重连
@@ -547,9 +560,10 @@ public class XianyuWebSocketClient extends WebSocketClient {
             return;
         }
         try {
-            String cleanCid = cid.replace("@goofish", "");
-            String cleanToId = toId.replace("@goofish", "");
-            log.info("【账号{}】准备发送消息: cleanCid={}, cleanToId={}, text={}", accountId, cleanCid, cleanToId, text);
+            String cleanCid = normalizeGoofishId(cid);
+            String cleanToId = normalizeGoofishId(toId);
+            log.info("【账号{}】准备发送消息: cleanCid={}, cleanToId={}, textLength={}",
+                    accountId, cleanCid, cleanToId, text == null ? 0 : text.length());
 
             Map<String, Object> textContent = new HashMap<>();
             textContent.put("contentType", 1);
@@ -586,20 +600,13 @@ public class XianyuWebSocketClient extends WebSocketClient {
             messageBody.put("msgReadStatusSetting", 1);
 
             Map<String, Object> receivers = new HashMap<>();
-            java.util.List<String> actualReceivers = new java.util.ArrayList<>();
-            actualReceivers.add(cleanToId + "@goofish");
-            String senderUserId = myUserId != null ? myUserId : accountId;
-            actualReceivers.add(senderUserId + "@goofish");
-            receivers.put("actualReceivers", actualReceivers);
+            receivers.put("actualReceivers", buildActualReceivers(cleanToId));
 
             Map<String, Object> message = new HashMap<>();
             message.put("lwp", "/r/MessageSend/sendByReceiverScope");
 
             Map<String, String> headers = new HashMap<>();
             headers.put("mid", generateMid());
-            if (sessionId != null) {
-                headers.put("sid", sessionId);
-            }
             message.put("headers", headers);
 
             java.util.List<Object> body = new java.util.ArrayList<>();
@@ -634,18 +641,18 @@ public class XianyuWebSocketClient extends WebSocketClient {
      * @param text 消息文本内容
      * @return true=服务端返回200，false=失败或超时
      */
-    public boolean sendMessageWithResult(String cid, String toId, String text) {
+    public WsSendStatus sendMessageAwaitAck(String cid, String toId, String text) {
         if (!isConnected) {
             log.error("【账号{}】WebSocket未连接，无法发送消息", accountId);
-            return false;
+            return WsSendStatus.NOT_CONNECTED;
         }
-        
+
         try {
-            String cleanCid = cid.replace("@goofish", "");
-            String cleanToId = toId.replace("@goofish", "");
+            String cleanCid = normalizeGoofishId(cid);
+            String cleanToId = normalizeGoofishId(toId);
             
-            log.info("【账号{}】准备发送消息: cleanCid={}, cleanToId={}, text={}", 
-                    accountId, cleanCid, cleanToId, text);
+            log.info("【账号{}】准备发送消息: cleanCid={}, cleanToId={}, textLength={}",
+                    accountId, cleanCid, cleanToId, text == null ? 0 : text.length());
             
             Map<String, Object> textContent = new HashMap<>();
             textContent.put("contentType", 1);
@@ -684,10 +691,7 @@ public class XianyuWebSocketClient extends WebSocketClient {
             messageBody.put("msgReadStatusSetting", 1);
             
             Map<String, Object> receivers = new HashMap<>();
-            java.util.List<String> actualReceivers = new java.util.ArrayList<>();
-            actualReceivers.add(cleanToId + "@goofish");
-            String senderUserId = myUserId != null ? myUserId : accountId;
-            actualReceivers.add(senderUserId + "@goofish");
+            List<String> actualReceivers = buildActualReceivers(cleanToId);
             receivers.put("actualReceivers", actualReceivers);
             
             log.info("【账号{}】消息接收者列表: {}", accountId, actualReceivers);
@@ -698,9 +702,6 @@ public class XianyuWebSocketClient extends WebSocketClient {
             String mid = generateMid();
             Map<String, String> headers = new HashMap<>();
             headers.put("mid", mid);
-            if (sessionId != null) {
-                headers.put("sid", sessionId);
-            }
             message.put("headers", headers);
             
             java.util.List<Object> body = new java.util.ArrayList<>();
@@ -711,12 +712,10 @@ public class XianyuWebSocketClient extends WebSocketClient {
             CompletableFuture<Integer> future = new CompletableFuture<>();
             pendingResponses.put(mid, future);
             
-            String messageJson = objectMapper.writeValueAsString(message);
-            log.debug("【账号{}】发送消息JSON: {}", accountId, messageJson);
-            send(messageJson);
-            log.info("【账号{}】消息已发送到WebSocket，等待响应: mid={}", accountId, mid);
-            
             try {
+                String messageJson = objectMapper.writeValueAsString(message);
+                send(messageJson);
+                log.info("【账号{}】消息已发送到WebSocket，等待响应: mid={}", accountId, mid);
                 Integer code = future.get(10, TimeUnit.SECONDS);
                 boolean success = code != null && code == 200;
                 if (success) {
@@ -724,18 +723,22 @@ public class XianyuWebSocketClient extends WebSocketClient {
                 } else {
                     log.error("【账号{}】❌ 消息发送失败(服务端返回{}): mid={}", accountId, code, mid);
                 }
-                return success;
+                return success ? WsSendStatus.ACK_OK : WsSendStatus.ACK_FAIL;
             } catch (java.util.concurrent.TimeoutException e) {
-                log.warn("【账号{}】消息发送超时(10秒)，视为发送成功: mid={}", accountId, mid);
-                return true;
+                log.warn("【账号{}】消息发送ACK超时(10秒)，结果待人工核对: mid={}", accountId, mid);
+                return WsSendStatus.ACK_TIMEOUT;
             } finally {
-                pendingResponses.remove(mid);
+                pendingResponses.remove(mid, future);
             }
             
         } catch (Exception e) {
             log.error("【账号{}】❌ 发送消息失败: cid={}, toId={}", accountId, cid, toId, e);
-            return false;
+            return WsSendStatus.ACK_FAIL;
         }
+    }
+
+    public boolean sendMessageWithResult(String cid, String toId, String text) {
+        return sendMessageAwaitAck(cid, toId, text) == WsSendStatus.ACK_OK;
     }
     
     /**
@@ -748,27 +751,35 @@ public class XianyuWebSocketClient extends WebSocketClient {
      * @param height 图片高度
      */
     public void sendImageMessage(String cid, String toId, String imageUrl, int width, int height) {
+        String cleanCid = normalizeGoofishId(cid);
+        String cleanToId = normalizeGoofishId(toId);
+        String cleanImageUrl = imageUrl == null ? "" : imageUrl.trim();
+        if (cleanCid.isEmpty() || cleanToId.isEmpty() || cleanImageUrl.isEmpty()) {
+            log.error("{}图片消息参数无效: cleanCid={}, cleanToId={}, imageUrl为空={}",
+                    logPrefix(), cleanCid, cleanToId, cleanImageUrl.isEmpty());
+            return;
+        }
+        int safeWidth = width <= 0 ? 800 : width;
+        int safeHeight = height <= 0 ? 600 : height;
+
         if (!isConnected) {
             log.error("{}WebSocket未连接，无法发送图片消息", logPrefix());
             return;
         }
-        
+
         try {
-            String cleanCid = cid.replace("@goofish", "");
-            String cleanToId = toId.replace("@goofish", "");
-            
-            log.info("{}准备发送图片消息: cid={}, toId={}, url={}, size={}x{}", 
-                    logPrefix(), cleanCid, cleanToId, imageUrl, width, height);
+            log.info("{}准备发送图片消息: cid={}, toId={}, size={}x{}",
+                    logPrefix(), cleanCid, cleanToId, safeWidth, safeHeight);
             
             // 构造图片消息内容
             Map<String, Object> imageContent = new HashMap<>();
             imageContent.put("contentType", 2);
             
             Map<String, Object> pics = new HashMap<>();
-            pics.put("height", height);
+            pics.put("height", safeHeight);
             pics.put("type", 0);
-            pics.put("url", imageUrl);
-            pics.put("width", width);
+            pics.put("url", cleanImageUrl);
+            pics.put("width", safeWidth);
             
             Map<String, Object> imageData = new HashMap<>();
             imageData.put("pics", java.util.Collections.singletonList(pics));
@@ -777,8 +788,6 @@ public class XianyuWebSocketClient extends WebSocketClient {
             // Base64编码
             String imageJson = objectMapper.writeValueAsString(imageContent);
             String imageBase64 = java.util.Base64.getEncoder().encodeToString(imageJson.getBytes("UTF-8"));
-            
-            log.debug("{}图片内容JSON: {}", logPrefix(), imageJson);
             
             // 构造消息体
             Map<String, Object> messageBody = new HashMap<>();
@@ -810,12 +819,7 @@ public class XianyuWebSocketClient extends WebSocketClient {
             
             // 接收方
             Map<String, Object> receivers = new HashMap<>();
-            java.util.List<String> actualReceivers = new java.util.ArrayList<>();
-            actualReceivers.add(cleanToId + "@goofish");
-            if (myUserId != null) {
-                actualReceivers.add(myUserId + "@goofish");
-            }
-            receivers.put("actualReceivers", actualReceivers);
+            receivers.put("actualReceivers", buildActualReceivers(cleanToId));
             
             // 构造完整消息
             Map<String, Object> message = new HashMap<>();
@@ -832,9 +836,8 @@ public class XianyuWebSocketClient extends WebSocketClient {
             
             // 发送
             String messageJson = objectMapper.writeValueAsString(message);
-            log.debug("{}发送图片消息JSON: {}", logPrefix(), messageJson);
             send(messageJson);
-            log.info("{}✅ 图片消息已发送: {}", logPrefix(), imageUrl);
+            log.info("{}✅ 图片消息已发送", logPrefix());
             
         } catch (Exception e) {
             log.error("{}❌ 发送图片消息失败: cid={}, toId={}", logPrefix(), cid, toId, e);
@@ -844,27 +847,35 @@ public class XianyuWebSocketClient extends WebSocketClient {
     /**
      * 发送图片消息并等待服务端响应确认
      */
-    public boolean sendImageMessageWithResult(String cid, String toId, String imageUrl, int width, int height) {
+    public WsSendStatus sendImageMessageAwaitAck(String cid, String toId, String imageUrl, int width, int height) {
+        String cleanCid = normalizeGoofishId(cid);
+        String cleanToId = normalizeGoofishId(toId);
+        String cleanImageUrl = imageUrl == null ? "" : imageUrl.trim();
+        if (cleanCid.isEmpty() || cleanToId.isEmpty() || cleanImageUrl.isEmpty()) {
+            log.error("{}图片消息参数无效: cleanCid={}, cleanToId={}, imageUrl为空={}",
+                    logPrefix(), cleanCid, cleanToId, cleanImageUrl.isEmpty());
+            return WsSendStatus.ACK_FAIL;
+        }
+        int safeWidth = width <= 0 ? 800 : width;
+        int safeHeight = height <= 0 ? 600 : height;
+
         if (!isConnected) {
             log.error("{}WebSocket未连接，无法发送图片消息", logPrefix());
-            return false;
+            return WsSendStatus.NOT_CONNECTED;
         }
 
         try {
-            String cleanCid = cid.replace("@goofish", "");
-            String cleanToId = toId.replace("@goofish", "");
-
-            log.info("{}准备发送图片消息(等待结果): cid={}, toId={}, url={}, size={}x{}",
-                    logPrefix(), cleanCid, cleanToId, imageUrl, width, height);
+            log.info("{}准备发送图片消息(等待结果): cid={}, toId={}, size={}x{}",
+                    logPrefix(), cleanCid, cleanToId, safeWidth, safeHeight);
 
             Map<String, Object> imageContent = new HashMap<>();
             imageContent.put("contentType", 2);
 
             Map<String, Object> pics = new HashMap<>();
-            pics.put("height", height);
+            pics.put("height", safeHeight);
             pics.put("type", 0);
-            pics.put("url", imageUrl);
-            pics.put("width", width);
+            pics.put("url", cleanImageUrl);
+            pics.put("width", safeWidth);
 
             Map<String, Object> imageData = new HashMap<>();
             imageData.put("pics", java.util.Collections.singletonList(pics));
@@ -901,12 +912,7 @@ public class XianyuWebSocketClient extends WebSocketClient {
             messageBody.put("msgReadStatusSetting", 1);
 
             Map<String, Object> receivers = new HashMap<>();
-            java.util.List<String> actualReceivers = new java.util.ArrayList<>();
-            actualReceivers.add(cleanToId + "@goofish");
-            if (myUserId != null) {
-                actualReceivers.add(myUserId + "@goofish");
-            }
-            receivers.put("actualReceivers", actualReceivers);
+            receivers.put("actualReceivers", buildActualReceivers(cleanToId));
 
             Map<String, Object> message = new HashMap<>();
             message.put("lwp", "/r/MessageSend/sendByReceiverScope");
@@ -914,9 +920,6 @@ public class XianyuWebSocketClient extends WebSocketClient {
             String mid = generateMid();
             Map<String, String> headers = new HashMap<>();
             headers.put("mid", mid);
-            if (sessionId != null) {
-                headers.put("sid", sessionId);
-            }
             message.put("headers", headers);
 
             java.util.List<Object> body = new java.util.ArrayList<>();
@@ -927,11 +930,10 @@ public class XianyuWebSocketClient extends WebSocketClient {
             CompletableFuture<Integer> future = new CompletableFuture<>();
             pendingResponses.put(mid, future);
 
-            String messageJson = objectMapper.writeValueAsString(message);
-            send(messageJson);
-            log.info("{}图片消息已发送，等待响应: mid={}", logPrefix(), mid);
-
             try {
+                String messageJson = objectMapper.writeValueAsString(message);
+                send(messageJson);
+                log.info("{}图片消息已发送，等待响应: mid={}", logPrefix(), mid);
                 Integer code = future.get(10, TimeUnit.SECONDS);
                 boolean success = code != null && code == 200;
                 if (success) {
@@ -939,18 +941,49 @@ public class XianyuWebSocketClient extends WebSocketClient {
                 } else {
                     log.error("{}❌ 图片消息发送失败(服务端返回{}): mid={}", logPrefix(), code, mid);
                 }
-                return success;
+                return success ? WsSendStatus.ACK_OK : WsSendStatus.ACK_FAIL;
             } catch (java.util.concurrent.TimeoutException e) {
-                log.warn("{}图片消息发送超时(10秒)，视为发送成功: mid={}", logPrefix(), mid);
-                return true;
+                log.warn("{}图片消息发送ACK超时(10秒)，结果待人工核对: mid={}", logPrefix(), mid);
+                return WsSendStatus.ACK_TIMEOUT;
             } finally {
-                pendingResponses.remove(mid);
+                pendingResponses.remove(mid, future);
             }
 
         } catch (Exception e) {
             log.error("{}❌ 发送图片消息失败: cid={}, toId={}", logPrefix(), cid, toId, e);
-            return false;
+            return WsSendStatus.ACK_FAIL;
         }
+    }
+
+    public boolean sendImageMessageWithResult(String cid, String toId, String imageUrl, int width, int height) {
+        return sendImageMessageAwaitAck(cid, toId, imageUrl, width, height) == WsSendStatus.ACK_OK;
+    }
+
+    private List<String> buildActualReceivers(String cleanToId) {
+        List<String> actualReceivers = new ArrayList<>();
+        String buyerId = normalizeGoofishId(cleanToId);
+        if (!buyerId.isEmpty()) {
+            actualReceivers.add(buyerId + "@goofish");
+        }
+
+        String senderId = normalizeGoofishId(myUserId);
+        if (senderId.isEmpty()) {
+            senderId = normalizeGoofishId(accountId);
+        }
+        if (!senderId.isEmpty()) {
+            String senderReceiver = senderId + "@goofish";
+            if (!actualReceivers.contains(senderReceiver)) {
+                actualReceivers.add(senderReceiver);
+            }
+        }
+        return actualReceivers;
+    }
+
+    private String normalizeGoofishId(String id) {
+        if (id == null) {
+            return "";
+        }
+        return id.replace("@goofish", "").trim();
     }
     
     /**

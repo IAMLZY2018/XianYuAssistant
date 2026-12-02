@@ -94,11 +94,15 @@ export function refreshGoods(xianyuAccountId: number) {
 }
 
 // 获取商品详情
-export function getGoodsDetail(xyGoodId: string) {
+export function getGoodsDetail(xyGoodId: string, xianyuAccountId: number) {
   return request<GoodsDetailResponse>({
     url: '/items/detail',
     method: 'POST',
-    data: { xyGoodId }
+    data: {
+      xyGoodId,
+      xianyuAccountId,
+      cookieId: String(xianyuAccountId)
+    }
   });
 }
 
@@ -122,6 +126,18 @@ export function updateAutoConfirmShipment(data: {
 }) {
   return request({
     url: '/items/updateAutoConfirmShipment',
+    method: 'POST',
+    data
+  });
+}
+
+export function updateAutoBargainFreeShipping(data: {
+  xianyuAccountId: number;
+  xyGoodsId: string;
+  autoBargainFreeShipping: number;
+}) {
+  return request({
+    url: '/items/updateAutoBargainFreeShipping',
     method: 'POST',
     data
   });

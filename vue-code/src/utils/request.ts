@@ -21,6 +21,7 @@ export function setAuthToken(token: string, username: string) {
 export function clearAuthToken() {
   localStorage.removeItem(TOKEN_KEY)
   localStorage.removeItem(USERNAME_KEY)
+  localStorage.removeItem('xianyu_current_account_id')
 }
 
 /** 获取用户名 */
@@ -50,11 +51,9 @@ service.interceptors.request.use(
     if (token) {
       config.headers.Authorization = `Bearer ${token}`
     }
-    console.log('发送请求:', config.url, config.data)
     return config
   },
   (error) => {
-    console.error('请求错误:', error)
     return Promise.reject(error)
   }
 )
@@ -62,7 +61,6 @@ service.interceptors.request.use(
 // 响应拦截器
 service.interceptors.response.use(
   (response: AxiosResponse<ApiResponse<any>>) => {
-    console.log('收到响应:', response.config.url, response.data)
     const res = response.data
 
     // 401未登录 -> 跳转登录页
@@ -94,7 +92,6 @@ service.interceptors.response.use(
     return response // 保持返回完整的 AxiosResponse
   },
   (error) => {
-    console.error('响应错误:', error)
     // 只有在错误消息未显示过时才弹出提示
     if (!(error as any).messageShown) {
       toast.error(error.message || '网络请求失败')

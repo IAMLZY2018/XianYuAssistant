@@ -60,6 +60,11 @@ public class AutoDeliveryConfigRespDTO {
      * 自动确认发货开关：0-关闭，1-开启
      */
     private Integer autoConfirmShipment;
+
+    /**
+     * 拼一刀自动免拼开关：0-关闭，1-开启
+     */
+    private Integer autoBargainFreeShipping;
     
     /**
      * 创建时间

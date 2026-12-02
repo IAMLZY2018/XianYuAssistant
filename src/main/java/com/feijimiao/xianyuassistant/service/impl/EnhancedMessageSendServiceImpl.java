@@ -1,6 +1,9 @@
 package com.feijimiao.xianyuassistant.service.impl;
 
 import com.feijimiao.xianyuassistant.config.WebSocketConfig;
+import com.feijimiao.xianyuassistant.enums.WsSendStatus;
+import com.feijimiao.xianyuassistant.service.AccountMtopPacer;
+import com.feijimiao.xianyuassistant.service.AccountRiskGuardService;
 import com.feijimiao.xianyuassistant.service.EnhancedMessageSendService;
 import com.feijimiao.xianyuassistant.service.WebSocketService;
 import com.feijimiao.xianyuassistant.websocket.XianyuWebSocketClient;
@@ -10,6 +13,7 @@ import org.springframework.stereotype.Service;
 
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -32,6 +36,12 @@ public class EnhancedMessageSendServiceImpl implements EnhancedMessageSendServic
     
     @Autowired
     private WebSocketConfig config;
+
+    @Autowired
+    private AccountRiskGuardService riskGuardService;
+
+    @Autowired
+    private AccountMtopPacer accountMtopPacer;
     
     // 消息发送统计
     private final Map<Long, Long> messageSendCounts = new ConcurrentHashMap<>();
@@ -50,6 +60,11 @@ public class EnhancedMessageSendServiceImpl implements EnhancedMessageSendServic
     public MessageSendResult sendMessageWithRetry(Long accountId, String chatId, String toUserId, String message, boolean simulateHumanDelay) {
         // 更新发送统计
         messageSendCounts.merge(accountId, 1L, Long::sum);
+
+        if (!riskGuardService.isOperationAllowed(accountId, "WS_SEND")) {
+            messageSendFailCounts.merge(accountId, 1L, Long::sum);
+            return MessageSendResult.FAILED;
+        }
         
         // 检查WebSocket连接
         if (!webSocketService.isConnected(accountId)) {
@@ -69,23 +84,33 @@ public class EnhancedMessageSendServiceImpl implements EnhancedMessageSendServic
         
         for (int attempt = 1; attempt <= maxAttempts; attempt++) {
             try {
-                log.info("【账号{}】发送消息 (尝试 {}/{}): chatId={}, toUserId={}, message={}", 
-                        accountId, attempt, maxAttempts, chatId, toUserId, message);
+                log.info("【账号{}】发送消息 (尝试 {}/{}): chatId={}, toUserId={}, messageLength={}",
+                        accountId, attempt, maxAttempts, chatId, toUserId, message == null ? 0 : message.length());
                 
-                // 发送消息
-                boolean success = webSocketService.sendMessage(accountId, chatId, toUserId, message);
+                accountMtopPacer.acquireSlotAndWait(String.valueOf(accountId), AccountMtopPacer.PacingTier.WS_SEND);
+                WsSendStatus status = webSocketService.sendMessageAwaitAck(accountId, chatId, toUserId, message);
                 
-                if (success) {
+                if (status == WsSendStatus.ACK_OK) {
                     // 更新成功统计
                     messageSendSuccessCounts.merge(accountId, 1L, Long::sum);
                     log.info("【账号{}】✅ 消息发送成功: chatId={}, toUserId={}", accountId, chatId, toUserId);
                     return MessageSendResult.SUCCESS;
-                } else {
+                }
+                if (status == WsSendStatus.ACK_TIMEOUT) {
+                    messageSendFailCounts.merge(accountId, 1L, Long::sum);
+                    log.warn("【账号{}】消息 ACK 超时，结果不确定，不执行重试", accountId);
+                    return MessageSendResult.ACK_TIMEOUT;
+                }
+                if (status == WsSendStatus.NOT_CONNECTED) {
+                    messageSendFailCounts.merge(accountId, 1L, Long::sum);
+                    return MessageSendResult.NOT_CONNECTED;
+                }
+                if (status == WsSendStatus.ACK_FAIL) {
                     log.warn("【账号{}】消息发送失败 (尝试 {}/{})", accountId, attempt, maxAttempts);
                     
-                    // 如果不是最后一次尝试，等待后重试
                     if (attempt < maxAttempts) {
-                        Thread.sleep(retryDelay);
+                        long backoff = retryDelay * attempt + ThreadLocalRandom.current().nextLong(0, 401);
+                        Thread.sleep(backoff);
                     }
                 }
             } catch (InterruptedException e) {

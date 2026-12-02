@@ -36,6 +36,7 @@ const showImageUploader = ref(false)
 const messageListRef = ref<HTMLElement | null>(null)
 const hasMore = ref(true)
 const loadingMore = ref(false)
+let requestSeq = 0
 
 const isMobile = ref(false)
 const checkScreenSize = () => {
@@ -67,7 +68,17 @@ const scrollToBottom = () => {
 }
 
 const loadContext = async (append = false) => {
-  if (!props.sid) return
+  if (!props.sid || !props.xianyuAccountId) {
+    requestSeq++
+    messages.value = []
+    hasMore.value = false
+    loading.value = false
+    loadingMore.value = false
+    return
+  }
+  const accountId = props.xianyuAccountId
+  const sid = props.sid
+  const currentRequestSeq = ++requestSeq
   
   if (append) {
     loadingMore.value = true
@@ -81,7 +92,8 @@ const loadContext = async (append = false) => {
     const limit = 20
     const offset = append ? messages.value.length : 0
     
-    const res = await getContextMessages({ sid: props.sid, limit, offset })
+    const res = await getContextMessages({ xianyuAccountId: accountId, sid, limit, offset })
+    if (currentRequestSeq !== requestSeq || accountId !== props.xianyuAccountId || sid !== props.sid) return
     const msgList = res?.data || []
     const newMessages = Array.isArray(msgList) ? msgList : []
     
@@ -97,13 +109,17 @@ const loadContext = async (append = false) => {
       scrollToBottom()
     }
   } catch (error) {
-    console.error('加载上下文失败:', error)
+    if (currentRequestSeq === requestSeq && accountId === props.xianyuAccountId && sid === props.sid) {
+      console.error('加载上下文失败:', error)
+    }
     if (!append) {
       messages.value = []
     }
   } finally {
-    loading.value = false
-    loadingMore.value = false
+    if (currentRequestSeq === requestSeq) {
+      loading.value = false
+      loadingMore.value = false
+    }
   }
 }
 
@@ -147,9 +163,13 @@ const stopRefresh = () => {
 }
 
 const refreshMessages = async () => {
-  if (!props.sid) return
+  if (!props.sid || !props.xianyuAccountId) return
+  const accountId = props.xianyuAccountId
+  const sid = props.sid
+  const currentRequestSeq = ++requestSeq
   try {
-    const res = await getContextMessages({ sid: props.sid, limit: 20, offset: 0 })
+    const res = await getContextMessages({ xianyuAccountId: accountId, sid, limit: 20, offset: 0 })
+    if (currentRequestSeq !== requestSeq || accountId !== props.xianyuAccountId || sid !== props.sid) return
     const msgList = res?.data || []
     const newMessages = Array.isArray(msgList) ? msgList.reverse() : []
     if (newMessages.length !== messages.value.length || JSON.stringify(newMessages) !== JSON.stringify(messages.value)) {
@@ -169,6 +189,16 @@ watch(() => props.visible, (newVal) => {
     stopRefresh()
   }
 })
+
+watch(() => [props.xianyuAccountId, props.sid] as const, () => {
+  requestSeq++
+  messages.value = []
+  hasMore.value = true
+  if (props.visible && props.sid && props.xianyuAccountId) {
+    loadContext()
+    startRefresh()
+  }
+}, { immediate: true })
 
 const formatTime = (timestamp: string | number) => {
   const ts = Number(timestamp)

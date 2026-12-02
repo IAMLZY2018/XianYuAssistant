@@ -41,9 +41,10 @@ public class KamiConfigController {
     }
 
     @PostMapping("/detail")
-    public ResultObject<KamiConfigRespDTO> getConfigById(@RequestParam("id") Long id) {
+    public ResultObject<KamiConfigRespDTO> getConfigById(@RequestParam("id") Long id,
+                                                         @RequestParam("xianyuAccountId") Long xianyuAccountId) {
         try {
-            return kamiConfigService.getConfigById(id);
+            return kamiConfigService.getConfigById(id, xianyuAccountId);
         } catch (Exception e) {
             log.error("查询卡密配置详情失败", e);
             return ResultObject.failed("查询卡密配置详情失败: " + e.getMessage());
@@ -51,9 +52,10 @@ public class KamiConfigController {
     }
 
     @PostMapping("/delete")
-    public ResultObject<Void> deleteConfig(@RequestParam("id") Long id) {
+    public ResultObject<Void> deleteConfig(@RequestParam("id") Long id,
+                                           @RequestParam("xianyuAccountId") Long xianyuAccountId) {
         try {
-            return kamiConfigService.deleteConfig(id);
+            return kamiConfigService.deleteConfig(id, xianyuAccountId);
         } catch (Exception e) {
             log.error("删除卡密配置失败", e);
             return ResultObject.failed("删除卡密配置失败: " + e.getMessage());
@@ -81,9 +83,11 @@ public class KamiConfigController {
     }
 
     @PostMapping("/item/list")
-    public ResultObject<List<KamiItemRespDTO>> getKamiItemsByConfigId(@RequestParam("kamiConfigId") Long kamiConfigId) {
+    public ResultObject<List<KamiItemRespDTO>> getKamiItemsByConfigId(
+            @RequestParam("kamiConfigId") Long kamiConfigId,
+            @RequestParam("xianyuAccountId") Long xianyuAccountId) {
         try {
-            return kamiConfigService.getKamiItemsByConfigId(kamiConfigId);
+            return kamiConfigService.getKamiItemsByConfigId(kamiConfigId, xianyuAccountId);
         } catch (Exception e) {
             log.error("查询卡密列表失败", e);
             return ResultObject.failed("查询卡密列表失败: " + e.getMessage());
@@ -101,9 +105,10 @@ public class KamiConfigController {
     }
 
     @PostMapping("/item/delete")
-    public ResultObject<Void> deleteKamiItem(@RequestParam("id") Long id) {
+    public ResultObject<Void> deleteKamiItem(@RequestParam("id") Long id,
+                                             @RequestParam("xianyuAccountId") Long xianyuAccountId) {
         try {
-            return kamiConfigService.deleteKamiItem(id);
+            return kamiConfigService.deleteKamiItem(id, xianyuAccountId);
         } catch (Exception e) {
             log.error("删除卡密失败", e);
             return ResultObject.failed("删除卡密失败: " + e.getMessage());
@@ -111,9 +116,10 @@ public class KamiConfigController {
     }
 
     @PostMapping("/item/reset")
-    public ResultObject<Void> resetKamiItem(@RequestParam("id") Long id) {
+    public ResultObject<Void> resetKamiItem(@RequestParam("id") Long id,
+                                            @RequestParam("xianyuAccountId") Long xianyuAccountId) {
         try {
-            return kamiConfigService.resetKamiItem(id);
+            return kamiConfigService.resetKamiItem(id, xianyuAccountId);
         } catch (Exception e) {
             log.error("重置卡密状态失败", e);
             return ResultObject.failed("重置卡密状态失败: " + e.getMessage());

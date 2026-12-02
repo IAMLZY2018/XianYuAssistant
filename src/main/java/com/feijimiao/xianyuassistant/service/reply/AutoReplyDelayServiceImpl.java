@@ -13,6 +13,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.IntSupplier;
 
 /**
  * 自动回复延时调度服务
@@ -54,6 +56,9 @@ public class AutoReplyDelayServiceImpl implements AutoReplyDelayService {
     
     /** 延时任务调度线程池 */
     private ScheduledExecutorService scheduler;
+
+    /** 执行 AI/RAG 与消息发送的独立有界线程池 */
+    private ThreadPoolExecutor replyExecutor;
     
     /**
      * 待执行的延时任务映射
@@ -72,6 +77,9 @@ public class AutoReplyDelayServiceImpl implements AutoReplyDelayService {
      * </ul>
      */
     private final Map<String, List<ChatMessageData>> pendingMessages = new ConcurrentHashMap<>();
+
+    private final ConcurrentHashMap<String, Object> sessionLocks = new ConcurrentHashMap<>();
+    private IntSupplier delayJitterSeconds = () -> ThreadLocalRandom.current().nextInt(3);
     
     @PostConstruct
     public void init() {
@@ -80,6 +88,12 @@ public class AutoReplyDelayServiceImpl implements AutoReplyDelayService {
             t.setDaemon(true);
             return t;
         });
+        replyExecutor = new ThreadPoolExecutor(6, 12, 60, TimeUnit.SECONDS,
+                new ArrayBlockingQueue<>(200), r -> {
+                    Thread t = new Thread(r, "auto-reply-worker");
+                    t.setDaemon(true);
+                    return t;
+                }, new ThreadPoolExecutor.CallerRunsPolicy());
         log.info("自动回复延时调度器初始化完成");
     }
     
@@ -102,6 +116,17 @@ public class AutoReplyDelayServiceImpl implements AutoReplyDelayService {
                 }
             } catch (InterruptedException e) {
                 scheduler.shutdownNow();
+                Thread.currentThread().interrupt();
+            }
+        }
+        if (replyExecutor != null) {
+            replyExecutor.shutdown();
+            try {
+                if (!replyExecutor.awaitTermination(30, TimeUnit.SECONDS)) {
+                    replyExecutor.shutdownNow();
+                }
+            } catch (InterruptedException e) {
+                replyExecutor.shutdownNow();
                 Thread.currentThread().interrupt();
             }
         }
@@ -130,60 +155,65 @@ public class AutoReplyDelayServiceImpl implements AutoReplyDelayService {
         String sId = messageData.getSId();
         String taskKey = buildTaskKey(accountId, sId);
         
-        // 防线1：消息到来时立即检查人工接管
-        boolean isTakenOver = takeoverManager.isTakenOver(accountId, sId);
-        log.info("【账号{}】提交延时任务前检查人工接管: sId={}, isTakenOver={}", accountId, sId, isTakenOver);
-        
-        if (isTakenOver) {
-            log.info("【账号{}】会话已被人工接管，跳过自动回复: sId={}", accountId, sId);
-            return;
-        }
-
-        int delaySeconds = configProvider.getDelaySeconds(accountId, messageData.getXyGoodsId());
-        log.info("【账号{}】提交延时回复任务: sId={}, delay={}s", accountId, sId, delaySeconds);
-        
-        // 取消该会话之前的延时任务（买家连续发消息时重新计时）
-        cancelDelayTask(accountId, sId);
-        
-        // 追加消息到待处理列表
-        pendingMessages.compute(taskKey, (key, existingList) -> {
-            if (existingList == null) existingList = new ArrayList<>();
-            existingList.add(messageData);
-            return existingList;
-        });
-        
-        // 提交新的延时任务
-        ScheduledFuture<?> future = scheduler.schedule(() -> {
-            try {
-                pendingTasks.remove(taskKey);
-                
-                // 防线2：延时到期时再次检查人工接管（防止并发竞态）
-                if (takeoverManager.isTakenOver(accountId, sId)) {
-                    log.info("【账号{}】延时任务到期时会话已被人工接管，取消自动回复: sId={}", accountId, sId);
-                    pendingMessages.remove(taskKey);
-                    return;
-                }
-
-                List<ChatMessageData> messageList = pendingMessages.remove(taskKey);
-                if (messageList != null && !messageList.isEmpty()) {
-                    log.info("【账号{}】延时任务到期，执行自动回复: sId={}, 消息数={}", accountId, sId, messageList.size());
-                    autoReplyService.executeAutoReply(messageList);
-                }
-            } catch (Exception e) {
-                log.error("【账号{}】执行延时回复任务异常: sId={}", accountId, sId, e);
+        Object sessionLock = sessionLocks.computeIfAbsent(taskKey, ignored -> new Object());
+        synchronized (sessionLock) {
+            boolean isTakenOver = takeoverManager.isTakenOver(accountId, sId);
+            if (isTakenOver) {
+                log.info("【账号{}】会话已被人工接管，跳过自动回复: sId={}", accountId, sId);
+                return;
             }
-        }, delaySeconds, TimeUnit.SECONDS);
-        
-        pendingTasks.put(taskKey, future);
+
+            int delaySeconds = Math.max(0, configProvider.getDelaySeconds(accountId, messageData.getXyGoodsId()));
+            delaySeconds += Math.max(0, Math.min(2, delayJitterSeconds.getAsInt()));
+            log.info("【账号{}】提交延时回复任务: sId={}, delay={}s", accountId, sId, delaySeconds);
+
+            ScheduledFuture<?> previous = pendingTasks.remove(taskKey);
+            if (previous != null && !previous.isDone()) {
+                previous.cancel(false);
+            }
+            pendingMessages.compute(taskKey, (key, existingList) -> {
+                List<ChatMessageData> messages = existingList == null ? new ArrayList<>() : existingList;
+                messages.add(messageData);
+                return messages;
+            });
+
+            AtomicReference<ScheduledFuture<?>> selfFuture = new AtomicReference<>();
+            ScheduledFuture<?> future = scheduler.schedule(() -> {
+                List<ChatMessageData> messageList;
+                synchronized (sessionLock) {
+                    ScheduledFuture<?> ownFuture = selfFuture.get();
+                    if (ownFuture == null || !pendingTasks.remove(taskKey, ownFuture)) {
+                        return;
+                    }
+                    if (takeoverManager.isTakenOver(accountId, sId)) {
+                        pendingMessages.remove(taskKey);
+                        return;
+                    }
+                    messageList = pendingMessages.remove(taskKey);
+                }
+                if (messageList != null && !messageList.isEmpty()) {
+                    try {
+                        replyExecutor.execute(() -> autoReplyService.executeAutoReply(messageList));
+                    } catch (RejectedExecutionException e) {
+                        log.error("【账号{}】回复执行线程池已关闭，未能提交会话回复: sId={}", accountId, sId, e);
+                    }
+                }
+            }, delaySeconds, TimeUnit.SECONDS);
+            selfFuture.set(future);
+            pendingTasks.put(taskKey, future);
+        }
     }
     
     @Override
     public void cancelDelayTask(Long accountId, String sId) {
         if (accountId == null || sId == null) return;
         String taskKey = buildTaskKey(accountId, sId);
-        ScheduledFuture<?> future = pendingTasks.remove(taskKey);
-        if (future != null && !future.isDone()) {
-            future.cancel(false);
+        Object sessionLock = sessionLocks.computeIfAbsent(taskKey, ignored -> new Object());
+        synchronized (sessionLock) {
+            ScheduledFuture<?> future = pendingTasks.remove(taskKey);
+            if (future != null && !future.isDone()) {
+                future.cancel(false);
+            }
         }
     }
     
@@ -219,11 +249,16 @@ public class AutoReplyDelayServiceImpl implements AutoReplyDelayService {
         }
 
         int minutes = configProvider.getInterventionMinutes(accountId, xyGoodsId);
-        takeoverManager.takeover(accountId, sId, minutes);
-
-        // 立即取消该会话的延时任务和待处理消息
-        cancelDelayTask(accountId, sId);
-        pendingMessages.remove(buildTaskKey(accountId, sId));
+        String taskKey = buildTaskKey(accountId, sId);
+        Object sessionLock = sessionLocks.computeIfAbsent(taskKey, ignored -> new Object());
+        synchronized (sessionLock) {
+            takeoverManager.takeover(accountId, sId, minutes);
+            ScheduledFuture<?> future = pendingTasks.remove(taskKey);
+            if (future != null && !future.isDone()) {
+                future.cancel(false);
+            }
+            pendingMessages.remove(taskKey);
+        }
 
         log.info("【账号{}】卖家手动回复，人工接管: sId={}, xyGoodsId={}, {}分钟后恢复", accountId, sId, xyGoodsId, minutes);
     }

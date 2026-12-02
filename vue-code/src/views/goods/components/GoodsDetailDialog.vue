@@ -38,11 +38,11 @@ const dialogWidth = computed(() => {
 
 // 加载商品详情
 const loadDetail = async () => {
-  if (!props.goodsId) return;
+  if (!props.goodsId || !props.accountId) return;
 
   loading.value = true;
   try {
-    const response = await getGoodsDetail(props.goodsId);
+    const response = await getGoodsDetail(props.goodsId, props.accountId);
     if (response.code === 0 || response.code === 200) {
       goodsDetail.value = response.data?.itemWithConfig || null;
       

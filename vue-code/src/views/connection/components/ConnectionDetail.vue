@@ -2,7 +2,14 @@
 import { ref, watch, computed, onBeforeUnmount } from 'vue'
 import { showConfirm } from '@/utils/confirm'
 import { toast } from '@/utils/toast'
-import { getConnectionStatus, startConnection, stopConnection } from '@/api/websocket'
+import {
+  clearAccountRisk,
+  getBatchConnectionStatus,
+  getConnectionStatus,
+  startConnection,
+  stopConnection,
+  type BatchConnectionStatus
+} from '@/api/websocket'
 import { queryOperationLogs, type OperationLog } from '@/api/operation-log'
 import { showSuccess, showError, showInfo } from '@/utils'
 import CredentialModal from './CredentialModal.vue'
@@ -23,7 +30,7 @@ interface ConnectionStatus {
   xianyuAccountId: number
   connected: boolean
   status: string
-  cookieStatus?: number
+  cookieStatus?: number | null
   cookieText?: string
   mH5Tk?: string
   mh5Tk?: string
@@ -36,14 +43,40 @@ interface ConnectionStatus {
 interface Props {
   accountId: number | null
   accountName?: string
+  batchStatus?: BatchConnectionStatus | null
 }
 
 const props = defineProps<Props>()
+const emit = defineEmits<{
+  (e: 'status-changed', accountId: number): void
+}>()
 
-const connectionStatus = ref<ConnectionStatus | null>(null)
+const credentialDetails = ref<ConnectionStatus | null>(null)
+const localBatchStatus = ref<BatchConnectionStatus | null>(null)
 const statusLoading = ref(false)
 const operationLogs = ref<OperationLog[]>([])
 let statusInterval: number | null = null
+let statusRequestSeq = 0
+
+const riskStatus = computed(() => props.batchStatus || localBatchStatus.value)
+const connectionStatus = computed<ConnectionStatus | null>(() => {
+  const summary = riskStatus.value
+  const details = credentialDetails.value
+  if (!summary && !details) return null
+  return {
+    xianyuAccountId: props.accountId || details?.xianyuAccountId || 0,
+    connected: summary?.connected ?? details?.connected ?? false,
+    status: details?.status || (summary?.connected ? '已连接' : '未连接'),
+    cookieStatus: summary?.cookieStatus ?? details?.cookieStatus,
+    cookieText: details?.cookieText,
+    mH5Tk: details?.mH5Tk,
+    mh5Tk: details?.mh5Tk,
+    websocketToken: details?.websocketToken,
+    tokenExpireTime: summary?.tokenExpireTime ?? details?.tokenExpireTime,
+    autoDeliveryOn: summary?.autoDeliveryOn ?? details?.autoDeliveryOn,
+    autoReplyOn: summary?.autoReplyOn ?? details?.autoReplyOn
+  }
+})
 
 const showManualUpdateCookieDialog = ref(false)
 const showQRUpdateDialog = ref(false)
@@ -51,20 +84,44 @@ const showCaptchaGuideDialog = ref(false)
 const showCredentialDialog = ref(false)
 
 const loadConnectionStatus = async (silent = false) => {
-  if (!props.accountId) return
+  const accountId = props.accountId
+  if (!accountId) return
+  const requestSeq = ++statusRequestSeq
   if (!silent) statusLoading.value = true
   try {
-    const response = await getConnectionStatus(props.accountId)
+    const response = await getConnectionStatus(accountId)
+    if (requestSeq !== statusRequestSeq || props.accountId !== accountId) return
     if (response.code === 0 || response.code === 200) {
-      connectionStatus.value = response.data as ConnectionStatus
+      credentialDetails.value = response.data as ConnectionStatus
     } else {
       throw new Error(response.msg || '获取连接状态失败')
     }
   } catch (error: any) {
     console.error('加载状态失败:', error.message)
   } finally {
-    statusLoading.value = false
+    if (requestSeq === statusRequestSeq) statusLoading.value = false
   }
+}
+
+const loadRiskStatus = async () => {
+  const accountId = props.accountId
+  if (!accountId || props.batchStatus) return
+  try {
+    const response = await getBatchConnectionStatus()
+    if (props.accountId !== accountId || props.batchStatus) return
+    if (response.code === 0 || response.code === 200) {
+      localBatchStatus.value = (response.data || []).find(
+        item => Number(item.xianyuAccountId) === accountId
+      ) || null
+    }
+  } catch (error: any) {
+    console.error('加载风控状态失败:', error.message)
+  }
+}
+
+const notifyStatusChanged = () => {
+  if (props.accountId) emit('status-changed', props.accountId)
+  void loadRiskStatus()
 }
 
 const loadOperationLogs = async () => {
@@ -92,7 +149,9 @@ const handleStartConnection = async () => {
   try {
     const response = await startConnection(props.accountId)
     if (response.code === 0 || response.code === 200) {
-      await loadConnectionStatus()
+      await loadRiskStatus()
+      if (showCredentialDialog.value) await loadConnectionStatus()
+      notifyStatusChanged()
       toast.info('1、请勿使用闲鱼网页版进行消息回复，不然容易触发风控；2、刚开始使用会掉线且无法自动刷新的情况，属于正常，多挂几天就好了；3、有问题可以在"系统设置"->"关于"加入交流群；')
     } else if (response.code === 1001 && response.data?.needCaptcha) {
       showCaptchaGuideDialog.value = true
@@ -122,7 +181,9 @@ const handleStopConnection = async () => {
     const response = await stopConnection(props.accountId)
     if (response.code === 0 || response.code === 200) {
       showSuccess('连接已断开')
-      await loadConnectionStatus()
+      await loadRiskStatus()
+      if (showCredentialDialog.value) await loadConnectionStatus()
+      notifyStatusChanged()
     } else {
       throw new Error(response.msg || '断开连接失败')
     }
@@ -134,16 +195,46 @@ const handleStopConnection = async () => {
 }
 
 const handleRefresh = async () => {
-  await Promise.all([loadConnectionStatus(), loadOperationLogs()])
+  await Promise.all([
+    loadRiskStatus(),
+    loadOperationLogs(),
+    showCredentialDialog.value ? loadConnectionStatus() : Promise.resolve()
+  ])
   showInfo('状态已刷新')
 }
 
 const handleManualUpdateCookieSuccess = async () => {
-  await loadConnectionStatus()
+  await loadRiskStatus()
+  if (showCredentialDialog.value) await loadConnectionStatus()
+  notifyStatusChanged()
 }
 
 const handleQRUpdateSuccess = async () => {
-  await loadConnectionStatus()
+  await loadRiskStatus()
+  if (showCredentialDialog.value) await loadConnectionStatus()
+  notifyStatusChanged()
+}
+
+const handleClearRisk = async () => {
+  const accountId = props.accountId
+  if (!accountId) return
+  try {
+    await showConfirm('解除风控后该账号会恢复自动化操作，确定继续吗？', '确认解除风控')
+  } catch {
+    return
+  }
+  try {
+    const response = await clearAccountRisk(accountId, '管理员手动解除风控')
+    if (response.code !== 0 && response.code !== 200) {
+      throw new Error(response.msg || '解除风控失败')
+    }
+    if (response.data === false) throw new Error('风控状态未能解除')
+    showSuccess('风控状态已解除')
+    await loadRiskStatus()
+    notifyStatusChanged()
+  } catch (error: any) {
+    showError('解除风控失败: ' + error.message)
+  }
 }
 
 const handleCaptchaConfirm = () => {
@@ -215,19 +306,29 @@ const getOperationStatusColor = (status: number) => {
 const canSyncGoods = computed(() => connectionStatus.value?.cookieStatus === 1)
 const canAutoReply = computed(() => connectionStatus.value?.connected === true)
 
+watch(() => props.batchStatus, (value) => {
+  if (value) localBatchStatus.value = value
+}, { immediate: true })
+
 watch(() => props.accountId, (newId) => {
+  statusRequestSeq++
+  credentialDetails.value = null
+  operationLogs.value = []
+  localBatchStatus.value = props.batchStatus || null
   if (newId) {
-    loadConnectionStatus()
-    loadOperationLogs()
+    void loadRiskStatus()
+    void loadOperationLogs()
+    if (showCredentialDialog.value) void loadConnectionStatus()
     if (statusInterval) clearInterval(statusInterval)
     statusInterval = window.setInterval(() => {
       if (props.accountId) {
-        loadConnectionStatus(true)
+        loadRiskStatus()
         loadOperationLogs()
       }
     }, 10000)
   } else {
-    connectionStatus.value = null
+    credentialDetails.value = null
+    localBatchStatus.value = null
     operationLogs.value = []
     if (statusInterval) {
       clearInterval(statusInterval)
@@ -235,6 +336,16 @@ watch(() => props.accountId, (newId) => {
     }
   }
 }, { immediate: true })
+
+watch(showCredentialDialog, (opened) => {
+  if (opened) {
+    void loadConnectionStatus()
+  } else {
+    statusRequestSeq++
+    statusLoading.value = false
+    credentialDetails.value = null
+  }
+})
 
 onBeforeUnmount(() => {
   if (statusInterval) clearInterval(statusInterval)
@@ -251,6 +362,21 @@ onBeforeUnmount(() => {
     <div v-else class="detail-scroll" :class="{ 'detail-scroll--loading': statusLoading }">
       <div v-if="connectionStatus" class="detail-body">
         <div v-if="accountName" class="detail-account-name">{{ accountName }}</div>
+        <div v-if="riskStatus?.riskLevel === 'RISK_BLOCKED'" class="risk-alert" role="alert">
+          <div class="risk-alert__copy">
+            <strong>账号已被风控拦截</strong>
+            <span>{{ riskStatus.riskReason || '系统检测到异常操作，自动化任务已暂停。' }}</span>
+          </div>
+          <button class="btn btn--danger btn--small" :disabled="statusLoading" @click="handleClearRisk">
+            解除风控
+          </button>
+        </div>
+        <div v-else-if="riskStatus?.riskLevel === 'COOLDOWN'" class="risk-alert risk-alert--cooldown" role="status">
+          <div class="risk-alert__copy">
+            <strong>账号处于风控冷却中</strong>
+            <span>{{ riskStatus.riskReason || '部分自动化操作暂时受限。' }}</span>
+          </div>
+        </div>
         <div class="status-cards">
           <div class="status-card" :class="canSyncGoods ? 'status-card--success' : 'status-card--danger'">
             <div class="status-card__icon">
@@ -436,6 +562,47 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: 20px;
   padding: 20px 16px;
+}
+
+.risk-alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 16px;
+  border: 1px solid rgba(198, 40, 40, .24);
+  border-radius: 14px;
+  color: #8f1d1d;
+  background: rgba(255, 69, 58, .09);
+}
+
+.risk-alert--cooldown {
+  border-color: rgba(255, 159, 10, .28);
+  color: #8a5200;
+  background: rgba(255, 159, 10, .10);
+}
+
+.risk-alert__copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.risk-alert__copy strong { font-size: 13px; }
+.risk-alert__copy span { overflow-wrap: anywhere; }
+
+.btn--danger {
+  flex-shrink: 0;
+  color: #fff;
+  background: #c62828;
+}
+
+.btn--danger:disabled {
+  opacity: .55;
+  cursor: not-allowed;
 }
 
 .status-cards {
