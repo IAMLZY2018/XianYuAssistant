@@ -4,7 +4,7 @@ import { showConfirm } from '@/utils/confirm';
 import { toast } from '@/utils/toast';
 
 import { getConnectionStatus, startConnection, stopConnection } from '@/api/websocket';
-import { showSuccess, showError, showInfo } from '@/utils';
+import { showSuccess, showError, showInfo, formatTimestamp, parseTimestampMs } from '@/utils';
 import ManualUpdateCookieDialog from './ManualUpdateCookieDialog.vue';
 import ManualUpdateTokenDialog from './ManualUpdateTokenDialog.vue';
 import QRUpdateDialog from './QRUpdateDialog.vue';
@@ -17,7 +17,7 @@ interface ConnectionStatus {
   cookieStatus?: number;
   cookieText?: string;
   websocketToken?: string;
-  tokenExpireTime?: number;
+  tokenExpireTime?: number | string | null;
 }
 
 interface Props {
@@ -184,35 +184,21 @@ const getCookieStatusType = (status?: number) => {
   return typeMap[status] || 'info';
 };
 
-// 格式化时间戳
-const formatTimestamp = (timestamp?: number) => {
-  if (!timestamp) return '未设置';
-  const date = new Date(timestamp);
-  return date.toLocaleString('zh-CN', {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit'
-  });
-};
-
 // 判断Token是否过期
-const isTokenExpired = (timestamp?: number) => {
-  if (!timestamp) return false;
-  return Date.now() > timestamp;
+const isTokenExpired = (timestamp?: number | string | null) => {
+  const milliseconds = parseTimestampMs(timestamp);
+  return milliseconds !== null && Date.now() > milliseconds;
 };
 
 // 获取Token状态文本
-const getTokenStatusText = (timestamp?: number) => {
-  if (!timestamp) return '未设置';
+const getTokenStatusText = (timestamp?: number | string | null) => {
+  if (parseTimestampMs(timestamp) === null) return '未设置';
   return isTokenExpired(timestamp) ? '已过期' : '有效';
 };
 
 // 获取Token状态类型
-const getTokenStatusType = (timestamp?: number) => {
-  if (!timestamp) return 'info';
+const getTokenStatusType = (timestamp?: number | string | null) => {
+  if (parseTimestampMs(timestamp) === null) return 'info';
   return isTokenExpired(timestamp) ? 'danger' : 'success';
 };
 

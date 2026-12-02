@@ -221,6 +221,8 @@ public class XianyuWebSocketClient extends WebSocketClient {
                 if (lwpType != null && !"/!".equals(lwpType.toString())) {
                     log.debug("【账号{}】收到消息: lwp={}", accountId, lwpType);
                 }
+
+                tryCompletePendingResponse(messageData);
                 
                 // 检查消息类型和解密（参考Python的handle_message）
                 Object lwp = messageData.get("lwp");
@@ -630,6 +632,31 @@ public class XianyuWebSocketClient extends WebSocketClient {
         if (future != null && !future.isDone()) {
             future.complete(code);
             log.debug("【账号{}】完成pendingResponse: mid={}, code={}", accountId, mid, code);
+        }
+    }
+
+    private void tryCompletePendingResponse(Map<String, Object> messageData) {
+        if (messageData.get("lwp") != null || messageData.get("code") == null) {
+            return;
+        }
+
+        Object headersObj = messageData.get("headers");
+        if (!(headersObj instanceof Map)) {
+            return;
+        }
+
+        @SuppressWarnings("unchecked")
+        Map<String, Object> headers = (Map<String, Object>) headersObj;
+        Object mid = headers.get("mid");
+        if (mid == null || mid.toString().isBlank()) {
+            return;
+        }
+
+        try {
+            int codeValue = Integer.parseInt(messageData.get("code").toString());
+            completePendingResponse(mid.toString(), codeValue);
+        } catch (NumberFormatException e) {
+            log.debug("【账号{}】响应code不是有效数字，跳过pendingResponse回调: mid={}", accountId, mid);
         }
     }
 

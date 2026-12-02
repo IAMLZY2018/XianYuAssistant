@@ -66,7 +66,11 @@ public class OrderReconciliationServiceImpl implements OrderReconciliationServic
         item.setAttemptCount(0);
         item.setLastError(safeReason(reason));
         reconciliationMapper.upsert(item);
-        notifyFailure(accountId, orderId, "发货消息 ACK 超时，结果需人工核对；系统不会重发卡密");
+        String notificationReason = safeReason(reason);
+        if (notificationReason == null || notificationReason.isBlank()) {
+            notificationReason = "发货消息 ACK 超时，需人工核对是否已送达；系统已暂停自动重发";
+        }
+        notifyFailure(accountId, orderId, notificationReason);
     }
 
     @Override

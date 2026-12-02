@@ -10,6 +10,8 @@ public interface WebSocketService {
     com.feijimiao.xianyuassistant.enums.WsSendStatus sendImageMessageAwaitAck(Long accountId, String cid, String toId,
                                                                               String imageUrl, int width, int height);
 
+    void completePendingResponse(Long accountId, String mid, int code);
+
     void forceStopForRiskControl(Long accountId, String reason);
 
     void startAccountsStaggeredAsync(java.util.List<Long> accountIds);

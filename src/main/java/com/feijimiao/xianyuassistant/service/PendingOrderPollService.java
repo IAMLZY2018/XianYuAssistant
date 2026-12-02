@@ -72,12 +72,12 @@ public class PendingOrderPollService {
                 if (!(commonDataObj instanceof Map)) continue;
                 Map<String, Object> commonData = (Map<String, Object>) commonDataObj;
 
-                String orderId = (String) commonData.get("orderId");
-                String orderStatus = (String) commonData.get("orderStatus");
+                String orderId = stringValue(commonData.get("orderId"));
+                String orderStatus = stringValue(commonData.get("orderStatus"));
 
                 if (orderId == null || !"待发货".equals(orderStatus)) continue;
 
-                String itemId = (String) commonData.get("itemId");
+                String itemId = stringValue(commonData.get("itemId"));
                 if (itemId == null || itemId.isBlank() || !autoDeliveryGoodsIds.contains(itemId)) {
                     log.debug("【账号{}】跳过无需自动发货订单: orderId={}, itemId={}", accountId, orderId, itemId);
                     continue;
@@ -299,5 +299,9 @@ public class PendingOrderPollService {
         }
         String stage = existing.getBargainStage();
         return !"free_shipping_succeeded".equals(stage) && !"ready".equals(stage);
+    }
+
+    private String stringValue(Object value) {
+        return value == null ? null : value.toString();
     }
 }

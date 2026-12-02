@@ -26,6 +26,7 @@ import org.mockito.InOrder;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.MockedStatic;
+import org.mockito.ArgumentCaptor;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.mockito.junit.jupiter.MockitoSettings;
 import org.mockito.quality.Strictness;
@@ -232,6 +233,38 @@ class AutoDeliveryImageConfirmFlowTest {
         verify(orderService, never()).confirmShipment(anyLong(), anyString());
         verify(orderMapper).updateStateContentAndFailReason(eq(11L), eq(1),
                 eq("delivery-content"), isNull());
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {1, 2})
+    void ackTimeoutFailureReasonMatchesDeliveryMode(int deliveryMode) {
+        prepareCommonMocks(1, null);
+        XianyuGoodsAutoDeliveryConfig config = config(deliveryMode, 0, null, null);
+        String content = deliveryMode == 2 ? "card-content" : "text-content";
+        when(autoDeliveryConfigMapper.findByAccountIdAndGoodsIdNoSku(3L, "goods")).thenReturn(config);
+        when(orderMapper.selectByAccountIdAndOrderId(3L, "order-1"))
+                .thenReturn(order(0, "order-1", "buyer-user-1"));
+        when(deliveryStrategyResolver.resolve(eq(deliveryMode), any())).thenReturn(content);
+        when(webSocketService.sendMessageAwaitAck(3L, "conversation-1", "buyer-user-1", content))
+                .thenReturn(WsSendStatus.ACK_TIMEOUT);
+
+        service.executeDelivery(11L, 3L, "goods", "conversation-1@goofish",
+                "order-1", "buyer", false);
+
+        ArgumentCaptor<String> failReason = ArgumentCaptor.forClass(String.class);
+        ArgumentCaptor<String> reconciliationReason = ArgumentCaptor.forClass(String.class);
+        verify(orderMapper).updateStateContentAndFailReason(eq(11L), eq(-1), isNull(), failReason.capture());
+        verify(reconciliationService).recordUncertainWsSend(eq(3L), eq("order-1"),
+                reconciliationReason.capture());
+
+        String expectedFailReason = deliveryMode == 2
+                ? "卡密发货 ACK 超时，需人工核对；系统不会重发卡密"
+                : "发货消息 ACK 超时，需人工核对是否已送达；系统已暂停自动重发";
+        String expectedReconciliationReason = deliveryMode == 2
+                ? expectedFailReason
+                : "自动发货消息 ACK 超时";
+        assertThat(failReason.getValue()).isEqualTo(expectedFailReason);
+        assertThat(reconciliationReason.getValue()).isEqualTo(expectedReconciliationReason);
     }
 
     @ParameterizedTest

@@ -69,6 +69,15 @@ class OrderReconciliationServiceTest {
         verify(reconciliationMapper).markResolved(12L, "本地确认状态已完成");
     }
 
+    @Test
+    void uncertainWsSendAlertUsesProvidedDeliveryModeReason() {
+        String reason = "卡密发货 ACK 超时，需人工核对；系统不会重发卡密";
+
+        service.recordUncertainWsSend(5L, "ws-order", reason);
+
+        verify(emailNotifyService).sendAutoDeliveryFailEmail(null, null, "ws-order", reason);
+    }
+
     private XianyuOrderReconciliation item(Long id, String orderId, String kind, String status) {
         XianyuOrderReconciliation item = new XianyuOrderReconciliation();
         item.setId(id);

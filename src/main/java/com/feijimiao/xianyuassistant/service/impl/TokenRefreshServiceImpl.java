@@ -448,14 +448,6 @@ public class TokenRefreshServiceImpl implements TokenRefreshService {
                         if (loginOk) {
                             keepAliveSuccessCount++;
                             log.debug("【账号{}】hasLogin保活成功", account.getId());
-                            operationLogService.log(account.getId(),
-                                    com.feijimiao.xianyuassistant.constants.OperationConstants.Type.UPDATE,
-                                    com.feijimiao.xianyuassistant.constants.OperationConstants.Module.COOKIE,
-                                    "hasLogin保活成功",
-                                    com.feijimiao.xianyuassistant.constants.OperationConstants.Status.SUCCESS,
-                                    com.feijimiao.xianyuassistant.constants.OperationConstants.TargetType.COOKIE,
-                                    String.valueOf(account.getId()),
-                                    null, null, null, null);
                             
                             // 第2步：hasLogin成功后，立即刷新_m_h5_tk（使用最新Cookie）
                             // 关键：必须等hasLogin更新Cookie后，才能获取新Token

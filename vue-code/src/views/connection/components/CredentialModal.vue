@@ -4,6 +4,7 @@ import IconCookie from '@/components/icons/IconCookie.vue'
 import IconKey from '@/components/icons/IconKey.vue'
 import IconQrCode from '@/components/icons/IconQrCode.vue'
 import IconClose from '@/components/icons/IconClose.vue'
+import { formatTimestamp, parseTimestampMs } from '@/utils'
 
 interface ConnectionStatus {
   xianyuAccountId?: number
@@ -14,7 +15,7 @@ interface ConnectionStatus {
   mH5Tk?: string
   mh5Tk?: string
   websocketToken?: string
-  tokenExpireTime?: number
+  tokenExpireTime?: number | string | null
 }
 
 interface Props {
@@ -47,14 +48,16 @@ const getCookieStatusText = (status?: number | null) => {
   return '未知'
 }
 
-const getTokenStatusText = (timestamp?: number) => {
-  if (!timestamp) return '未设置'
-  return Date.now() > timestamp ? '已过期' : '有效'
+const getTokenStatusText = (timestamp?: number | string | null) => {
+  const milliseconds = parseTimestampMs(timestamp)
+  if (milliseconds === null) return '未设置'
+  return Date.now() > milliseconds ? '已过期' : '有效'
 }
 
-const getTokenStatusColor = (timestamp?: number) => {
-  if (!timestamp) return 'rgba(28,28,30,.55)'
-  return Date.now() > timestamp ? '#FF453A' : '#30D158'
+const getTokenStatusColor = (timestamp?: number | string | null) => {
+  const milliseconds = parseTimestampMs(timestamp)
+  if (milliseconds === null) return 'rgba(28,28,30,.55)'
+  return Date.now() > milliseconds ? '#FF453A' : '#30D158'
 }
 
 const getMH5TkStatusText = (token?: string) => {
@@ -65,15 +68,6 @@ const getMH5TkStatusText = (token?: string) => {
 const getMH5TkStatusColor = (token?: string) => {
   if (!token) return 'rgba(28,28,30,.55)'
   return '#30D158'
-}
-
-const formatTimestamp = (timestamp?: number) => {
-  if (!timestamp) return '未设置'
-  const date = new Date(timestamp)
-  return date.toLocaleString('zh-CN', {
-    year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', second: '2-digit'
-  }).replace(/\//g, '-')
 }
 
 const handleClose = () => {

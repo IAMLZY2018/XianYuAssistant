@@ -293,7 +293,7 @@ public class CookieRefreshServiceImpl implements CookieRefreshService {
                         operationLogService.log(accountId,
                                 OperationConstants.Type.UPDATE,
                                 OperationConstants.Module.COOKIE,
-                                "Cookie自动刷新成功",
+                                cookieChanged ? "Cookie自动刷新成功" : "Cookie保活检查有效",
                                 OperationConstants.Status.SUCCESS,
                                 OperationConstants.TargetType.COOKIE,
                                 String.valueOf(accountId),

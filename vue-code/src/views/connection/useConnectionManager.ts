@@ -9,7 +9,7 @@ import {
   type BatchConnectionStatus,
   type StartupStatus
 } from '@/api/websocket'
-import { showSuccess, showError, showInfo } from '@/utils'
+import { showSuccess, showError, showInfo, formatTimestamp, parseTimestampMs } from '@/utils'
 import type { Account } from '@/types'
 
 interface LogEntry {
@@ -203,17 +203,14 @@ export function useConnectionManager() {
     return map[status] || 'neutral'
   }
 
-  const formatTimestamp = (timestamp?: number) => {
-    if (!timestamp) return '未设置'
-    return new Date(timestamp).toLocaleString('zh-CN', {
-      year: 'numeric', month: '2-digit', day: '2-digit',
-      hour: '2-digit', minute: '2-digit', second: '2-digit'
-    })
+  const isTokenExpired = (timestamp?: number | string | null) => {
+    const milliseconds = parseTimestampMs(timestamp)
+    return milliseconds !== null && Date.now() > milliseconds
   }
-
-  const isTokenExpired = (timestamp?: number) => !!timestamp && Date.now() > timestamp
-  const getTokenStatusText = (timestamp?: number) => !timestamp ? '未设置' : isTokenExpired(timestamp) ? '已过期' : '有效'
-  const getTokenStatusType = (timestamp?: number) => !timestamp ? 'neutral' : isTokenExpired(timestamp) ? 'danger' : 'success'
+  const getTokenStatusText = (timestamp?: number | string | null) =>
+    parseTimestampMs(timestamp) === null ? '未设置' : isTokenExpired(timestamp) ? '已过期' : '有效'
+  const getTokenStatusType = (timestamp?: number | string | null) =>
+    parseTimestampMs(timestamp) === null ? 'neutral' : isTokenExpired(timestamp) ? 'danger' : 'success'
 
   onMounted(async () => {
     await loadAccounts()

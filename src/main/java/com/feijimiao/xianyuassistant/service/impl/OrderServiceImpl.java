@@ -486,7 +486,7 @@ public class OrderServiceImpl implements OrderService {
             OrderDetailFetcher.OrderDetailInfo detail = orderDetailFetcher.fetch(accountId, xyGoodsId, orderId);
             if (detail == null) {
                 String failReason = "获取订单详情失败(可能Cookie过期)，请检查Cookie状态";
-                markConsignFailed(existingOrder, accountId, xyGoodsId, orderId, null, failReason);
+                markConsignFailed(existingOrder, accountId, xyGoodsId, orderId, null, null, failReason);
                 return ConsignDeliveryResult.fail(failReason, null);
             }
 
@@ -508,7 +508,7 @@ public class OrderServiceImpl implements OrderService {
             }
             if (deliveryConfig == null) {
                 String failReason = "商品无发货配置，请先配置自动发货";
-                markConsignFailed(existingOrder, accountId, xyGoodsId, orderId, null, failReason);
+                markConsignFailed(existingOrder, accountId, xyGoodsId, orderId, detail, null, failReason);
                 return ConsignDeliveryResult.fail(failReason, null);
             }
 
@@ -547,7 +547,7 @@ public class OrderServiceImpl implements OrderService {
                     }
                     log.warn("【账号{}】发货内容解析失败: orderId={}, buyNum={}, resolvedCount={}, reason={}",
                             accountId, orderId, buyNum, i, failReason);
-                    markConsignFailed(existingOrder, accountId, xyGoodsId, orderId, partialContent, failReason);
+                    markConsignFailed(existingOrder, accountId, xyGoodsId, orderId, detail, partialContent, failReason);
                     return ConsignDeliveryResult.fail(failReason, partialContent);
                 }
                 if (i > 0) {
@@ -590,7 +590,7 @@ public class OrderServiceImpl implements OrderService {
             }
 
             String failReason = "虚拟发货API失败";
-            markConsignFailed(existingOrder, accountId, xyGoodsId, orderId, content, failReason);
+            markConsignFailed(existingOrder, accountId, xyGoodsId, orderId, detail, content, failReason);
             return ConsignDeliveryResult.fail(failReason, content);
         }
     }
@@ -617,7 +617,8 @@ public class OrderServiceImpl implements OrderService {
     }
 
     private void markConsignFailed(XianyuGoodsOrder existingOrder, Long accountId, String xyGoodsId,
-                                   String orderId, String content, String failReason) {
+                                   String orderId, OrderDetailFetcher.OrderDetailInfo detail,
+                                   String content, String failReason) {
         if (existingOrder != null) {
             orderMapper.updateStateContentAndFailReason(existingOrder.getId(), -1, content, failReason);
             return;
@@ -627,6 +628,16 @@ public class OrderServiceImpl implements OrderService {
         record.setXyGoodsId(xyGoodsId);
         record.setOrderId(orderId);
         record.setPnmId("api_" + orderId);
+        if (detail != null) {
+            record.setBuyerUserName(detail.buyerUserName);
+            record.setGoodsTitle(detail.goodsTitle);
+            record.setSkuName(detail.skuName);
+            record.setOrderCreateTime(detail.orderCreateTime);
+            record.setPaySuccessTime(detail.paySuccessTime);
+            record.setConsignTime(detail.consignTime);
+            record.setTotalPrice(detail.totalPrice);
+            record.setBuyNum(detail.buyNum);
+        }
         record.setContent(content);
         record.setState(-1);
         record.setConfirmState(0);

@@ -150,12 +150,11 @@ public class WebSocketMessageRouter {
                 Object mid = headers.get("mid");
                 if (mid != null) {
                     int codeValue = Integer.parseInt(code.toString());
-                    ((com.feijimiao.xianyuassistant.service.impl.WebSocketServiceImpl) webSocketService)
-                        .completePendingResponse(accountIdLong, mid.toString(), codeValue);
+                    webSocketService.completePendingResponse(accountIdLong, mid.toString(), codeValue);
                 }
             }
         } catch (Exception e) {
-            log.debug("完成pendingResponse失败: {}", e.getMessage());
+            log.warn("完成pendingResponse失败: accountId={}, error={}", accountId, e.getMessage());
         }
         
         try {

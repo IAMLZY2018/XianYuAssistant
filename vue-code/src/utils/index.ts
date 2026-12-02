@@ -33,6 +33,37 @@ export function formatTime(timestamp: number | string | Date): string {
   })
 }
 
+export function parseTimestampMs(timestamp?: number | string | null): number | null {
+  if (timestamp === undefined || timestamp === null) return null
+
+  const raw = typeof timestamp === 'string' ? timestamp.trim() : timestamp
+  if (raw === '') return null
+
+  if (typeof raw === 'number' || /^\d+$/.test(raw)) {
+    const numeric = Number(raw)
+    if (!Number.isFinite(numeric)) return null
+    return String(raw).length <= 10 ? numeric * 1000 : numeric
+  }
+
+  const parsed = new Date(raw).getTime()
+  return Number.isNaN(parsed) ? null : parsed
+}
+
+export function formatTimestamp(
+  timestamp?: number | string | null,
+  emptyText = '未设置'
+): string {
+  const milliseconds = parseTimestampMs(timestamp)
+  if (milliseconds === null) return emptyText
+
+  const date = new Date(milliseconds)
+  if (Number.isNaN(date.getTime())) return emptyText
+
+  const pad = (value: number) => String(value).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ` +
+    `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+}
+
 export function formatPrice(price: string | number): string {
   if (!price) return '¥0.00'
   const num = typeof price === 'string' ? parseFloat(price) : price

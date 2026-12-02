@@ -524,8 +524,14 @@ public class AutoDeliveryServiceImpl implements AutoDeliveryService {
                 accountMtopPacer.acquireSlotAndWait(String.valueOf(accountId), AccountMtopPacer.PacingTier.WS_SEND);
                 WsSendStatus sendStatus = webSocketService.sendMessageAwaitAck(accountId, cid, toId, content);
                 if (sendStatus == WsSendStatus.ACK_TIMEOUT) {
-                    reconciliationService.recordUncertainWsSend(accountId, orderId, "自动发货消息 ACK 超时");
-                    updateRecordState(recordId, -1, null, "发货 ACK 超时，需人工核对；系统不会重发卡密");
+                    String failReason = deliveryMode == 2
+                            ? "卡密发货 ACK 超时，需人工核对；系统不会重发卡密"
+                            : "发货消息 ACK 超时，需人工核对是否已送达；系统已暂停自动重发";
+                    String reconciliationReason = deliveryMode == 2
+                            ? failReason
+                            : "自动发货消息 ACK 超时";
+                    reconciliationService.recordUncertainWsSend(accountId, orderId, reconciliationReason);
+                    updateRecordState(recordId, -1, null, failReason);
                     return;
                 }
                 boolean success = sendStatus == WsSendStatus.ACK_OK;
@@ -928,8 +934,9 @@ public class AutoDeliveryServiceImpl implements AutoDeliveryService {
             accountMtopPacer.acquireSlotAndWait(String.valueOf(xianyuAccountId), AccountMtopPacer.PacingTier.WS_SEND);
             WsSendStatus sendStatus = webSocketService.sendMessageAwaitAck(xianyuAccountId, cid, toId, content);
             boolean success = sendStatus == WsSendStatus.ACK_OK;
+            String timeoutReason = "手工发货 ACK 超时，需人工核对是否已送达";
             if (sendStatus == WsSendStatus.ACK_TIMEOUT) {
-                reconciliationService.recordUncertainWsSend(xianyuAccountId, orderId, "人工触发发货消息 ACK 超时");
+                reconciliationService.recordUncertainWsSend(xianyuAccountId, orderId, timeoutReason);
             }
             if (success) {
                 updateRecordState(record.getId(), 1, content, null);
@@ -938,7 +945,7 @@ public class AutoDeliveryServiceImpl implements AutoDeliveryService {
                 return com.feijimiao.xianyuassistant.common.ResultObject.success("自定义发货成功");
             } else {
                 updateRecordState(record.getId(), -1, null, sendStatus == WsSendStatus.ACK_TIMEOUT
-                        ? "发货 ACK 超时，需人工核对；系统不会重发卡密" : "消息发送失败");
+                        ? timeoutReason : "消息发送失败");
                 log.error("【账号{}】自定义发货失败: orderId={}", xianyuAccountId, orderId);
                 return com.feijimiao.xianyuassistant.common.ResultObject.failed(sendStatus == WsSendStatus.ACK_TIMEOUT
                         ? "发货结果不确定，请人工核对" : "消息发送失败");

@@ -11,7 +11,7 @@ import {
   type BatchConnectionStatus
 } from '@/api/websocket'
 import { queryOperationLogs, type OperationLog } from '@/api/operation-log'
-import { showSuccess, showError, showInfo } from '@/utils'
+import { showSuccess, showError, showInfo, formatTimestamp, parseTimestampMs } from '@/utils'
 import CredentialModal from './CredentialModal.vue'
 import ManualUpdateCookieModal from './ManualUpdateCookieModal.vue'
 import QRUpdateDialog from './QRUpdateDialog.vue'
@@ -35,7 +35,7 @@ interface ConnectionStatus {
   mH5Tk?: string
   mh5Tk?: string
   websocketToken?: string
-  tokenExpireTime?: number
+  tokenExpireTime?: number | string | null
   autoDeliveryOn?: boolean
   autoReplyOn?: boolean
 }
@@ -255,27 +255,18 @@ const getCookieStatusColor = (status?: number) => {
   return 'rgba(28,28,30,.55)'
 }
 
-const formatTimestamp = (timestamp?: number | string) => {
-  if (!timestamp) return '未设置'
-  const date = new Date(timestamp)
-  return date.toLocaleString('zh-CN', {
-    year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', second: '2-digit'
-  }).replace(/\//g, '-')
+const isTokenExpired = (timestamp?: number | string | null) => {
+  const milliseconds = parseTimestampMs(timestamp)
+  return milliseconds !== null && Date.now() > milliseconds
 }
 
-const isTokenExpired = (timestamp?: number) => {
-  if (!timestamp) return false
-  return Date.now() > timestamp
-}
-
-const getTokenStatusText = (timestamp?: number) => {
-  if (!timestamp) return '未设置'
+const getTokenStatusText = (timestamp?: number | string | null) => {
+  if (parseTimestampMs(timestamp) === null) return '未设置'
   return isTokenExpired(timestamp) ? '已过期' : '有效'
 }
 
-const getTokenStatusColor = (timestamp?: number) => {
-  if (!timestamp) return 'rgba(28,28,30,.55)'
+const getTokenStatusColor = (timestamp?: number | string | null) => {
+  if (parseTimestampMs(timestamp) === null) return 'rgba(28,28,30,.55)'
   return isTokenExpired(timestamp) ? '#FF453A' : '#30D158'
 }
 
@@ -292,14 +283,14 @@ const getMH5TkStatusColor = (mH5Tk?: string) => {
 const h5Token = computed(() => connectionStatus.value?.mH5Tk || connectionStatus.value?.mh5Tk)
 
 const getOperationStatusText = (status: number) => {
-  const map: Record<number, string> = { 1: '成功', 2: '失败', 3: '部分成功' }
+  const map: Record<number, string> = { 0: '失败', 1: '成功', 2: '部分成功' }
   return map[status] || '未知'
 }
 
 const getOperationStatusColor = (status: number) => {
+  if (status === 0) return '#FF453A'
   if (status === 1) return '#30D158'
-  if (status === 2) return '#FF453A'
-  if (status === 3) return '#FF9F0A'
+  if (status === 2) return '#FF9F0A'
   return 'rgba(28,28,30,.55)'
 }
 

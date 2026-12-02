@@ -4,14 +4,23 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.feijimiao.xianyuassistant.enums.WsSendStatus;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -77,11 +86,61 @@ class XianyuWebSocketClientTest {
         assertThat(client.frames()).isEmpty();
     }
 
+    @Test
+    void handleMessageCompletesPendingAckWithOkCode() throws Exception {
+        ManualAckClient client = connectedManualClient("account-1");
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<WsSendStatus> result = executor.submit(
+                    () -> client.sendMessageAwaitAck("cid-1", "buyer-1", "hello"));
+
+            String mid = objectMapper.readTree(client.awaitFrame())
+                    .path("headers").path("mid").asText();
+            deliverResponse(client, mid, 200);
+
+            assertThat(result.get(3, TimeUnit.SECONDS)).isEqualTo(WsSendStatus.ACK_OK);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {401, 500})
+    void handleMessageCompletesPendingAckWithFailureCodeImmediately(int code) throws Exception {
+        ManualAckClient client = connectedManualClient("account-1");
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<WsSendStatus> result = executor.submit(
+                    () -> client.sendMessageAwaitAck("cid-1", "buyer-1", "hello"));
+
+            String mid = objectMapper.readTree(client.awaitFrame())
+                    .path("headers").path("mid").asText();
+            deliverResponse(client, mid, code);
+
+            assertThat(result.get(3, TimeUnit.SECONDS)).isEqualTo(WsSendStatus.ACK_FAIL);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
     private CapturingClient connectedClient(String accountId, String myUserId) {
         CapturingClient client = new CapturingClient(accountId);
         ReflectionTestUtils.setField(client, "isConnected", true);
         client.setMyUserId(myUserId);
         return client;
+    }
+
+    private ManualAckClient connectedManualClient(String accountId) {
+        ManualAckClient client = new ManualAckClient(accountId);
+        ReflectionTestUtils.setField(client, "isConnected", true);
+        return client;
+    }
+
+    private void deliverResponse(ManualAckClient client, String mid, int code) throws Exception {
+        Map<String, Object> response = new HashMap<>();
+        response.put("code", code);
+        response.put("headers", Map.of("mid", mid));
+        ReflectionTestUtils.invokeMethod(client, "handleMessage", objectMapper.writeValueAsString(response));
     }
 
     private List<String> receivers(JsonNode frame) {
@@ -124,6 +183,26 @@ class XianyuWebSocketClientTest {
 
         private List<String> frames() {
             return sentFrames;
+        }
+    }
+
+    private class ManualAckClient extends XianyuWebSocketClient {
+
+        private final BlockingQueue<String> sentFrames = new LinkedBlockingQueue<>();
+
+        private ManualAckClient(String accountId) {
+            super(URI.create("ws://127.0.0.1:1"), Map.of(), accountId, null);
+        }
+
+        @Override
+        public void send(String text) {
+            sentFrames.add(text);
+        }
+
+        private String awaitFrame() throws InterruptedException {
+            String frame = sentFrames.poll(2, TimeUnit.SECONDS);
+            assertThat(frame).isNotNull();
+            return frame;
         }
     }
 }
