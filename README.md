@@ -100,7 +100,7 @@
 
 ### 方式一：Docker部署（推荐）
 
-镜像地址：`iamlzy024/xianyuassistant`（[Docker Hub](https://hub.docker.com/r/iamlzy024/xianyuassistant)）
+镜像地址：`iamlzy/xianyuassistant`（[Docker Hub](https://hub.docker.com/r/iamlzy/xianyuassistant)）
 
 #### 环境要求
 - Docker 20.10+
@@ -118,7 +118,7 @@ docker run -d \
   -v $(pwd)/data/dbdata:/app/dbdata \
   -v $(pwd)/data/logs:/app/logs \
   --restart unless-stopped \
-  iamlzy024/xianyuassistant:4.0.0
+  iamlzy/xianyuassistant:4.0.0
 ```
 
 **Windows PowerShell**:
@@ -129,7 +129,7 @@ docker run -d `
   -v ${PWD}/data/dbdata:/app/dbdata `
   -v ${PWD}/data/logs:/app/logs `
   --restart unless-stopped `
-  iamlzy024/xianyuassistant:4.0.0
+  iamlzy/xianyuassistant:4.0.0
 ```
 
 如需始终使用最新版本，可将 `4.0.0` 替换为 `latest`。生产环境建议固定版本，避免升级时发生非预期变化。
@@ -148,7 +148,7 @@ docker run -d \
   -v /your/path/dbdata:/app/dbdata \
   -v /your/path/logs:/app/logs \
   --restart unless-stopped \
-  iamlzy024/xianyuassistant:4.0.0
+  iamlzy/xianyuassistant:4.0.0
 ```
 
 **配置项说明**:
@@ -182,7 +182,7 @@ docker run -d \
 ```yaml
 services:
   xianyu-assistant:
-    image: iamlzy024/xianyuassistant:4.0.0
+    image: iamlzy/xianyuassistant:4.0.0
     container_name: xianyu-assistant
     ports:
       - "12400:12400"
@@ -220,13 +220,13 @@ docker logs -f xianyu-assistant
 docker restart xianyu-assistant
 
 # 更新固定版本（将 4.0.1 替换为实际新版本号）
-docker pull iamlzy024/xianyuassistant:4.0.1
+docker pull iamlzy/xianyuassistant:4.0.1
 docker stop xianyu-assistant
 docker rm xianyu-assistant
 # 重新执行 docker run，并将镜像版本改为新版本号
 
 # 更新 latest 标签
-docker pull iamlzy024/xianyuassistant:latest
+docker pull iamlzy/xianyuassistant:latest
 docker stop xianyu-assistant
 docker rm xianyu-assistant
 # 重新执行 docker run，镜像保持 :latest
@@ -470,7 +470,7 @@ java -Xms256m -Xmx512m -Dserver.port=12400 -jar target/XianYuAssistant-4.0.0.jar
 ### v4.0.0 (2026-12-02)
 
 **🚀 发布与部署**
-- Docker 镜像更新为 `iamlzy024/xianyuassistant:4.0.0` / `latest`
+- Docker 镜像更新为 `iamlzy/xianyuassistant:4.0.0` / `latest`
 - 提供 `linux/amd64` 与 `linux/arm64` 双架构镜像
 - 修正 JAR 部署文档中的版本号、构建命令和数据目录说明
 
